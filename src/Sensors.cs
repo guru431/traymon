@@ -141,16 +141,14 @@ public sealed class UpsReading
 	/// </remarks>
 	public bool? OnBattery => Status switch { 3 => true, 2 or 4 or 6 or 9 or 10 or 12 or 13 or 14 or 15 or 16 or 17 => false, _ => null };
 
-	/// <summary>The load is going through a bypass instead of the inverter: the UPS will not carry
-	/// it through the next outage.</summary>
+	/// <summary>One of the explicit PowerNet bypass states that raises a bypass event.</summary>
 	public bool? Bypass => Status switch { 6 or 9 or 10 or 16 or 17 => true, >= 2 and <= 17 => false, _ => null };
 
 	/// <summary>
-	/// Working, but not the way it should be: AVR trimming or boosting the mains, or the load
-	/// running through a bypass instead of the inverter. None of these is "on battery", and all
-	/// of them mean the next outage may not be survived — so the plate turns yellow.
+	/// Output states that warrant a yellow plate. In eco mode (13), utility power goes directly
+	/// to the load and some models can briefly interrupt output while transferring to battery.
 	/// </summary>
-	public bool Degraded => Status is 4 or 6 or 7 or 8 or 9 or 10 or 12 or 16 or 17;
+	public bool Degraded => Status is 4 or 6 or 7 or 8 or 9 or 10 or 12 or 13 or 16 or 17;
 
 	/// <summary>What the status code means, for the tooltip.</summary>
 	public string StatusText => Status switch

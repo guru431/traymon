@@ -502,11 +502,16 @@ public sealed class ConfigTests : IDisposable
 	{
 		var config = new Config();
 		config.For("gpu.0").Color = "#112233";
+		Assert.False(config.TakeDirty());
 		Assert.True(config.Rename("gpu.0", "gpu.a1b2c3d4"));
+		Assert.True(config.TakeDirty());
 		Assert.Equal("#112233", config.Get("gpu.a1b2c3d4").Color);
 		Assert.Null(config.Get("gpu.0").Color);
 		// Nothing to move, and never over an entry that already exists.
+		config.For("gpu.1").Color = "#445566";
+		Assert.False(config.Rename("gpu.1", "gpu.a1b2c3d4"));
 		Assert.False(config.Rename("gpu.0", "gpu.a1b2c3d4"));
+		Assert.False(config.TakeDirty());
 	}
 
 	[Fact]

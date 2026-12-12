@@ -287,8 +287,8 @@ public sealed class UpsStatusTests
 
 	[Theory]
 	[InlineData(6, true)] [InlineData(9, true)] [InlineData(10, true)] [InlineData(16, true)] [InlineData(17, true)]
-	[InlineData(4, false)] [InlineData(12, false)] [InlineData(2, false)] [InlineData(15, false)]
-	public void BypassIsTheFiveBypassStatesAndNotAvr(int status, bool expected) =>
+	[InlineData(4, false)] [InlineData(12, false)] [InlineData(2, false)] [InlineData(13, false)] [InlineData(15, false)]
+	public void BypassMatchesThePowerNetBypassStates(int status, bool expected) =>
 		Assert.Equal(expected, new UpsReading { Status = status }.Bypass);
 
 	/// <summary>
@@ -303,12 +303,12 @@ public sealed class UpsStatusTests
 
 	[Theory]
 	[InlineData(4)]  [InlineData(6)]  [InlineData(7)]  [InlineData(8)]
-	[InlineData(9)]  [InlineData(10)] [InlineData(12)] [InlineData(16)] [InlineData(17)]
-	public void BypassAndAvrCountAsDegraded(int status) =>
+	[InlineData(9)]  [InlineData(10)] [InlineData(12)] [InlineData(13)] [InlineData(16)] [InlineData(17)]
+	public void BypassAvrAndEcoModeWarn(int status) =>
 		Assert.True(new UpsReading { Status = status }.Degraded);
 
 	[Theory]
-	[InlineData(2)] [InlineData(3)] [InlineData(13)] [InlineData(14)]
+	[InlineData(2)] [InlineData(3)] [InlineData(14)]
 	public void NormalRunningStatesAreNotDegraded(int status) =>
 		Assert.False(new UpsReading { Status = status }.Degraded);
 }

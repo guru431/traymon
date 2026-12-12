@@ -838,6 +838,7 @@ public bool Save(out string error) => Save(out error, out _);
 		if (!Icons.TryGetValue(from, out var s) || Icons.ContainsKey(to)) return false;
 		Icons.Remove(from);
 		Icons[to] = s;
+		_dirty = true;
 		return true;
 	}
 

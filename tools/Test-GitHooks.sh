@@ -237,6 +237,23 @@ rc=0
 printf '%s' "$output" | grep -q 'cannot determine the repository root' || rc=$?
 check "scanner: an unresolved repository root has a specific diagnostic" 0 "$rc"
 
+# The installer must also finish with a clear failure when Git cannot locate the denylist.
+mkdir -p "$repo/scripts" "$repo/.githooks"
+cp "$hooks/../scripts/enable-guard.sh" "$repo/scripts/"
+cp "$hooks/commit-msg" "$hooks/pre-commit" "$hooks/pre-push" "$hooks/_scan.sh" "$repo/.githooks/"
+printf '%s\n' '.sanitize-patterns*' > "$repo/.gitignore"
+rc=0
+output=$(bash -c '
+  git() { if [ "$1" = rev-parse ]; then return 1; fi; command git "$@"; }
+  export -f git
+  bash "$1"
+' bash "$repo/scripts/enable-guard.sh" 2>&1) || rc=$?
+check "installer: an unresolved repository root prevents success" 1 "$rc"
+rc=0
+printf '%s' "$output" | grep -q 'NOT done' || rc=$?
+check "installer: an unresolved repository root reaches the final diagnostic" 0 "$rc"
+git -C "$repo" config core.hooksPath "$hooks"
+
 # A successful enumeration says nothing about whether blob contents can be read.
 # The shim fails only the content operation, leaving rev-list and batch-check real.
 real_git=$(command -v git)

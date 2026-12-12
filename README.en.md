@@ -38,7 +38,7 @@ deliberately share the colour of directly attached disks:
 | Icon | Value | Plate | Yellow / red at |
 |---|---|---|---|
 | CPU | load, % | violet | 70 / 85 % |
-| °C | CPU package temperature | muted violet | 75 / 85 °C |
+| °C | hottest available CPU package temperature | muted violet | 75 / 85 °C |
 | RAM | used, GB | teal | 88 / 95 % of capacity |
 | GPU ×N | core load, % | maroon | 75 / 90 % |
 | VRAM ×N | video memory used, GB | green | 75 / 90 % of capacity |
@@ -50,7 +50,7 @@ deliberately share the colour of directly attached disks:
 | NET ×N | throughput per adapter, Mbit/s (in + out; Gbit/s past 10000, unit in the caption) | azure | 70 / 90 % of the link |
 | C: D: … | volume throughput, MB/s (read + write; GB/s past 10000) | brown | never highlighted |
 | GB ×N | free space per volume, GB (TB past 1000 GB, unit in the caption) | olive | 85 / 95 % used, or less than a configured number of GB left |
-| UPS | UPS battery charge, % | steel | 50 / 25 % charge, on battery, bypass, AVR or a worn battery |
+| UPS | UPS battery charge, % | steel | 50 / 25 % charge, on battery, bypass, AVR, eco mode or a worn battery |
 | BAT | laptop battery charge, % | moss | 40 / 15 % charge while on battery |
 | h | uptime since last reboot | slate | never highlighted |
 | ! | worst state across all icons | dark cyan | 78 / 100 arbitrary units |
@@ -126,8 +126,9 @@ one at five and a half minutes. Without it 9.9 ↔ 10.1 GB against a limit of 10
 
 **Fans, the UPS, the battery and free space have inverted severity:** a stopped fan is alarming,
 not a fast one; a low charge, not a high one; little free space, not a lot. Going onto battery
-turns the plate red at any charge. The plate also turns yellow on bypass, while AVR is
-trimming or boosting the mains, and when the UPS asks for a new battery; it turns red when
+turns the plate red at any charge. The plate also turns yellow on bypass, during AVR or eco mode,
+and when the UPS asks for a new battery. In eco mode the load runs directly on mains power,
+and on some models it can lose power briefly during transfer to battery. The plate turns red when
 less than five minutes of runtime are left, whatever the charge gauge claims — and when the agent
 carries no charge OID at all, the icon shows "—" and still raises the alarm. A **UPS self-test**
 (`onBatteryTest`) is not running on battery: the mains is there and the battery carries the load
@@ -150,8 +151,8 @@ one. It can be switched on or off per icon, and **the UPS going onto battery now
 checkbox** — it used to take a path of its own and ignore it. On the UPS the same checkbox also
 raises **warnings** (Warning in the log) when it enters or leaves a bypass and when it starts or
 stops asking for a new battery: yellow states, but the ones that decide whether the next outage is
-survived, on an icon hidden by default. AVR is not reported — on a poor mains it switches dozens of
-times a day. A state already present at startup is reported too: a RAID disk already failing, a
+survived, on an icon hidden by default. AVR and eco mode appear on the plate and in its tooltip.
+A state already present at startup is reported too: a RAID disk already failing, a
 volume already full, a UPS already on battery. The last 50 colour changes are listed in the
 diagnostics window. Event 1000 keeps stable message markers for filters: `[start]`, `[stop]`,
 `[critical]`, `[source-lost]`, `[source-returned]` and `[ups-state]`.

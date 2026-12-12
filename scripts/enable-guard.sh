@@ -80,8 +80,10 @@ if [ ! -f .githooks/_scan.sh ]; then
     rc=1
 else
     . .githooks/_scan.sh
-    denylist=$(scan_denylist_path)
-    if [ ! -f "$denylist" ]; then
+    if ! denylist=$(scan_denylist_path); then
+        echo "[warn] cannot locate the denylist — the personal-data check cannot be verified."
+        rc=1
+    elif [ ! -f "$denylist" ]; then
         echo "[warn] no denylist at $denylist — the personal-data check is SKIPPED on every commit"
         echo "       (the generic secret-format check does run). Create it, then re-run."
         rc=1
