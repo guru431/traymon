@@ -13,6 +13,7 @@
     <AssemblyName>TrayMon.Tests</AssemblyName>
     <RootNamespace>TrayMon.Tests</RootNamespace>
     <IsPackable>false</IsPackable>
+    <RunSettingsFilePath>$(MSBuildProjectDirectory)/TrayMon.runsettings</RunSettingsFilePath>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
@@ -24,6 +25,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\TrayMon.csproj" />
+    <None Include="..\..\README.md;..\..\README.en.md" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\tools\Check-ReadmeOutput.ps1" Link="Check-ReadmeOutput.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

@@ -590,4 +590,73 @@ public sealed class ConfigTests : IDisposable
 		Assert.Null(config.LoadNote);
 		Assert.Equal(scan, config.Tools.SmartctlScan);
 	}
+
+	[Fact]
+	public void SavePreservesAnExternalEditEvenBetweenComparisonAndReplace()
+	{
+		File.WriteAllText(Config.Path, """{"Icons":{"cpu":{"Label":"original"}}}""");
+		var local = Config.Read();
+		local.For("cpu").Color = "#123456";
+		local.BeforeReplace = () => File.WriteAllText(Config.Path, """{"Icons":{"cpu":{"Label":"external"}}}""");
+		Assert.False(local.Save(out _, out var changed));
+		Assert.True(changed);
+		Assert.Equal("external", Config.Read().Get("cpu").Label);
+		Assert.Null(Config.Read().Get("cpu").Color);
+	}
+
+	[Fact]
+	public void InvalidBandwidthAndGigabyteLimitsNeverReachSerialization()
+	{
+		File.WriteAllText(Config.Path, """
+			{"Net":{"Bandwidth":{"LAN":1e400,"Wi-Fi":123}},"Icons":{"free.C:":{"Warn":1e9,"Crit":1e9,"WarnGb":1e400}}}
+			""");
+		var config = Config.Read();
+		Assert.Contains("Net.Bandwidth.LAN", config.LoadNote);
+		Assert.Null(config.Net.BandwidthFor("LAN"));
+		Assert.Equal(123, config.Net.BandwidthFor("Wi-Fi"));
+		Assert.False(config.Get("free.C:").Alerts);
+		Assert.Null(config.Get("free.C:").WarnGb);
+		Assert.True(config.Save(out var error), error);
+	}
+
+
+	[Theory]
+	[InlineData("README.md")]
+	[InlineData("README.en.md")]
+	public void DocumentedConfigExamplesUseTheShippedSchemaAndLoad(string name)
+	{
+		var schemaFile = Path.Combine(AppContext.BaseDirectory, "TrayMon.schema.json");
+		using var schema = System.Text.Json.JsonDocument.Parse(File.ReadAllText(schemaFile));
+		var properties = schema.RootElement.GetProperty("properties");
+		var source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, name));
+		var examples = System.Text.RegularExpressions.Regex.Matches(source, "(?ms)^```json\r?\n(.*?)^```");
+		Assert.NotEmpty(examples);
+		foreach (System.Text.RegularExpressions.Match example in examples)
+		{
+			var json = example.Groups[1].Value;
+			using var document = System.Text.Json.JsonDocument.Parse(json);
+			foreach (var pair in document.RootElement.EnumerateObject())
+				Assert.True(properties.TryGetProperty(pair.Name, out _), $"Unknown schema field {pair.Name}");
+			File.WriteAllText(Config.Path, json);
+			var config = Config.Read();
+			Assert.Null(config.LoadError);
+			Assert.Null(config.LoadNote);
+		}
+		Assert.Equal(2000, properties.GetProperty("TickMs").GetProperty("minimum").GetInt32());
+		Assert.Equal(60000, properties.GetProperty("TickMs").GetProperty("maximum").GetInt32());
+		Assert.Equal(30, properties.GetProperty("Log").GetProperty("properties")
+			.GetProperty("EverySeconds").GetProperty("minimum").GetInt32());
+	}
+
+
+	[Fact]
+	public void SettingsSaveKeepsTheLocalSchemaReference()
+	{
+		File.WriteAllText(Config.Path, """{"$schema":"./TrayMon.schema.json","Icons":{"cpu":{"Enabled":true}}}""");
+		var config = Config.Read();
+		config.For("cpu").Color = "#123456";
+		Assert.True(config.Save(out var error), error);
+		Assert.Equal("./TrayMon.schema.json", Config.Read().SchemaReference);
+	}
+
 }

@@ -55,10 +55,7 @@ public sealed unsafe class PdhQuery : IDisposable
 	}
 
 	/// <summary>Refreshes every counter of this query. Rate counters need two collects to read.</summary>
-	public void Collect()
-	{
-		if (Available) PdhCollectQueryData(_query);
-	}
+	public bool Collect() => Available && PdhCollectQueryData(_query) == 0;
 
 	public double? Read(IntPtr counter)
 	{
@@ -85,7 +82,7 @@ public sealed unsafe class PdhQuery : IDisposable
 	/// Items are read straight out of it — <c>PdhCounterItem</c> is blittable, so walking it with
 	/// a pointer saves the marshaller a trip per instance, and \Process(*) has about 250 of them.
 	/// </summary>
-	public void ReadArray(IntPtr counter, List<(string Instance, double Value)> into)
+	public void ReadArray(IntPtr counter, List<(string Instance, double Value)> into, bool keepInstances = false)
 	{
 		into.Clear();
 		if (counter == IntPtr.Zero) return;
@@ -111,8 +108,10 @@ public sealed unsafe class PdhQuery : IDisposable
 					// that reads as a real measurement — every twelve seconds among ~250 processes,
 					// every six among adapters and volumes.
 					var status = items[i].Value.CStatus;
-					if (status != PDH_CSTATUS_VALID_DATA && status != PDH_CSTATUS_NEW_DATA) continue;
-					into.Add((name, items[i].Value.DoubleValue));
+					if ((status == PDH_CSTATUS_VALID_DATA || status == PDH_CSTATUS_NEW_DATA) &&
+						double.IsFinite(items[i].Value.DoubleValue))
+						into.Add((name, items[i].Value.DoubleValue));
+					else if (keepInstances) into.Add((name, double.NaN));
 				}
 				return;
 			}
@@ -188,6 +187,9 @@ public sealed class PerfSensors : IDisposable
 	private readonly List<(string Instance, double Value)> _reads = new();
 	private readonly List<(string Instance, double Value)> _writes = new();
 	private readonly List<(string Instance, double Value)> _processIoRaw = new();
+	private readonly HashSet<string> _volumeNames = new(StringComparer.Ordinal);
+	private readonly Dictionary<string, double> _receivedBy = new(StringComparer.Ordinal);
+	private readonly Dictionary<string, double> _readBy = new(StringComparer.Ordinal);
 	private readonly Dictionary<string, double> _sentBy = new(StringComparer.Ordinal);
 	private readonly Dictionary<string, double> _bandwidthBy = new(StringComparer.Ordinal);
 	private readonly Dictionary<string, double> _writtenBy = new(StringComparer.Ordinal);
@@ -196,9 +198,9 @@ public sealed class PerfSensors : IDisposable
 	// patterns — deterministic per name, and the same handful of names come back every tick.
 	private readonly Dictionary<string, bool> _physical = new(StringComparer.Ordinal);
 
-	private static readonly Comparison<(string Name, double InMb, double OutMb, double LinkMb)> ByNetName =
+	private static readonly Comparison<(string Name, double? InMb, double? OutMb, double LinkMb)> ByNetName =
 		(a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-	private static readonly Comparison<(string Name, double ReadMb, double WriteMb)> ByVolumeName =
+	private static readonly Comparison<(string Name, double? ReadMb, double? WriteMb)> ByVolumeName =
 		(a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal);
 
 	public string CounterInUse { get; } = "none";
@@ -249,65 +251,60 @@ public sealed class PerfSensors : IDisposable
 	/// </summary>
 	public void Read(Readings r, bool includeIo)
 	{
-		_query.Collect();
-
-		var cpu = _query.Read(_cpu);
+var cpu = _query.Collect() ? _query.Read(_cpu) : null;
 		r.CpuLoad = cpu.HasValue ? Math.Clamp(cpu.Value, 0, 100) : null;
 		if (!includeIo) return;
-		_ioQuery.Collect();
+		r.Nets.Clear();
+		r.Volumes.Clear();
+		r.IoCollectFailed = !_ioQuery.Collect();
+		if (r.IoCollectFailed) return;
+		r.IoAt = Environment.TickCount64;
 
 		const double mb = 1024.0 * 1024;
-		// Decimal, not binary, for anything that ends up drawn in megabits: a link is rated in
-		// millions of bits per second, so dividing by 1024² printed a gigabit port as 954 Mbit/s
-		// and understated every reading by 4.9 % against every other tool on the machine.
 		const double netMb = 1_000_000.0;
-
-		// Link speed comes from the same counters as the traffic: on a Hyper-V host the physical
-		// NIC belongs to the external switch and does not appear among .NET network interfaces
-		// at all — only "vEthernet (...)" does.
-		_ioQuery.ReadArray(_netIn, _in);
-		_ioQuery.ReadArray(_netOut, _out);
-		_ioQuery.ReadArray(_netBandwidth, _bandwidth);
-
-		r.Nets.Clear();
-		_adapters.Clear();
+		_ioQuery.ReadArray(_netIn, _in, keepInstances: true);
+		_ioQuery.ReadArray(_netOut, _out, keepInstances: true);
+		_ioQuery.ReadArray(_netBandwidth, _bandwidth, keepInstances: true);
+		Index(_in, _receivedBy);
 		Index(_out, _sentBy);
 		Index(_bandwidth, _bandwidthBy);
-		foreach (var x in _in)
+		_adapters.Clear();
+		AddNames(_in, _adapters);
+		AddNames(_out, _adapters);
+		AddNames(_bandwidth, _adapters);
+		foreach (var name in _adapters)
 		{
-			if (!IsPhysical(x.Instance)) continue;
-			_adapters.Add(x.Instance);
-			var outMb = _sentBy.TryGetValue(x.Instance, out var o) ? o / netMb : 0;
-			var linkMb = _bandwidthBy.TryGetValue(x.Instance, out var b) ? b / 8 / netMb : 0;
-			var inMb = x.Value / netMb;
-			// An unplugged adapter reports zero bandwidth; one that carries traffic is kept even
-			// then, so a driver that does not fill Current Bandwidth in cannot hide its icon.
-			// Decided on what was measured, before the configured figure below: deciding after it
-			// kept a Wi-Fi out of range or an unplugged cable alive as "0 · 0 % of 1200 Mbit/s" in
-			// its normal colour for as long as PDH listed the adapter.
-			if (linkMb <= 0 && inMb <= 0 && outMb <= 0) continue;
-			// A configured link speed wins. Current Bandwidth is missing on some drivers and
-			// meaningless on Wi-Fi (it is the momentary rate, not a capacity), and without a
-			// figure to divide by the utilisation reads 0 % — which looks like an idle line
-			// rather than like an unknown one.
-			var configured = _net?.BandwidthFor(x.Instance);
-			if (configured.HasValue) linkMb = configured.Value / 8;
-			r.Nets.Add((x.Instance, inMb, outMb, linkMb));
+			if (!IsPhysical(name)) continue;
+			var inMb = Direction(_receivedBy, name, netMb);
+			var outMb = Direction(_sentBy, name, netMb);
+			var linkMb = Direction(_bandwidthBy, name, 8 * netMb);
+			// A proven idle adapter with no link is filtered before applying configured speed.
+			if ((linkMb ?? 0) <= 0 && inMb is <= 0 && outMb is <= 0) continue;
+			var configured = _net?.BandwidthFor(name);
+			r.Nets.Add((name, inMb, outMb, configured.HasValue ? configured.Value / 8 : linkMb ?? 0));
 		}
 		r.Nets.Sort(ByNetName);
 
-		_ioQuery.ReadArray(_diskRead, _reads);
-		_ioQuery.ReadArray(_diskWrite, _writes);
+		_ioQuery.ReadArray(_diskRead, _reads, keepInstances: true);
+		_ioQuery.ReadArray(_diskWrite, _writes, keepInstances: true);
+		Index(_reads, _readBy);
 		Index(_writes, _writtenBy);
-		r.Volumes.Clear();
-		foreach (var x in _reads)
-		{
-			if (!IsVolume(x.Instance)) continue;
-			var write = _writtenBy.TryGetValue(x.Instance, out var w) ? w / mb : 0;
-			r.Volumes.Add((x.Instance, x.Value / mb, write));
-		}
+		_volumeNames.Clear();
+		AddNames(_reads, _volumeNames);
+		AddNames(_writes, _volumeNames);
+		foreach (var name in _volumeNames)
+			if (IsVolume(name))
+				r.Volumes.Add((name, Direction(_readBy, name, mb), Direction(_writtenBy, name, mb)));
 		r.Volumes.Sort(ByVolumeName);
 	}
+
+	private static void AddNames(List<(string Instance, double Value)> samples, HashSet<string> names)
+	{
+		foreach (var sample in samples) names.Add(sample.Instance);
+	}
+
+	internal static double? Direction(Dictionary<string, double> values, string name, double divisor) =>
+		values.TryGetValue(name, out var value) && double.IsFinite(value) ? value / divisor : null;
 
 	/// <summary>
 	/// Builds the name → value lookup for one counter. Matching two wildcard arrays by walking

@@ -31,8 +31,10 @@ internal static class Autostart
 {
 	public const string TaskName = "TrayMon";
 
-	/// <summary>TASK_CREATE_OR_UPDATE.</summary>
-	private const int CreateOrUpdate = 6;
+	// TASK_CREATION, TASK_ACTION_TYPE and the HRESULT returned for an absent task.
+	private const int CreateTask = 2, UpdateTask = 4;
+	private const int ExecAction = 0, HighestRunLevel = 1;
+	private const int TaskNotFound = unchecked((int)0x80070002);
 
 	/// <summary>TASK_LOGON_INTERACTIVE_TOKEN.</summary>
 	private const int InteractiveToken = 3;
@@ -127,38 +129,89 @@ internal static class Autostart
 			dynamic folder = service.GetFolder("\\");
 			dynamic task;
 			try { task = folder.GetTask(TaskName); }
-			catch (Exception) { return TaskState.None; }
+			catch (COMException ex) when (ex.HResult == TaskNotFound) { return TaskState.None; }
 
+			return InspectTask((object)task, ExePath, IsCurrentUser, out command, out note);
+		}
+		catch (Exception ex)
+		{
+			note = ex.Message;
+			return TaskState.Unreadable;
+		}
+	}
+
+	internal static TaskState InspectTask(object registeredTask, string executable, Func<string, bool> isCurrentUser,
+										 out string command, out string note)
+	{
+		command = note = null;
+		try
+		{
+			dynamic task = registeredTask;
 			dynamic definition = task.Definition;
-			dynamic actions = definition.Actions;
-			if (actions.Count < 1) { note = "задача без действия — запускать нечего"; return TaskState.Broken; }
-
-			// The COM collection is one-based, and Path comes back already unescaped — the string
-			// comparison used to be made against raw XML, where an ampersand in the path read as
-			// "&amp;" and the diagnostics window announced that the task launched another file.
+dynamic actions = definition.Actions;
+			if ((int)actions.Count != 1 || (int)actions[1].Type != ExecAction)
+			{
+				note = "ожидалось одно действие запуска программы";
+				return TaskState.Broken;
+			}
 			string path = actions[1].Path;
 			command = path?.Trim().Trim('"');
-			if (ExePath is null || !string.Equals(command, ExePath, StringComparison.OrdinalIgnoreCase))
+			if (string.IsNullOrWhiteSpace(command) || executable is null)
+			{
+				note = "не удалось установить принадлежность задачи";
+				return TaskState.Broken;
+			}
+			if (!string.Equals(command, executable, StringComparison.OrdinalIgnoreCase))
 			{
 				note = "задача запускает другой файл";
 				return TaskState.Foreign;
 			}
 
-			string principal = null;
-			try { principal = definition.Principal.UserId as string; } catch (Exception) { /* older scheduler */ }
-			if (principal is not null && !IsCurrentUser(principal))
+			string user = definition.Principal.UserId;
+			if (string.IsNullOrWhiteSpace(user))
+			{
+				note = "в задаче не указана учётная запись";
+				return TaskState.Broken;
+			}
+			if (!isCurrentUser(user))
 			{
 				note = "задача принадлежит другой учётной записи";
 				return TaskState.Foreign;
 			}
 
-			bool enabled = true;
-			try { enabled = (bool)task.Enabled; } catch (Exception) { /* older scheduler */ }
-			if (!enabled) { note = "задача отключена в планировщике"; return TaskState.Disabled; }
-
-			if (!HasLogonTrigger(definition))
+			string arguments = actions[1].Arguments;
+			if (!string.IsNullOrWhiteSpace(arguments))
 			{
-				note = "у задачи нет включённого триггера входа в систему";
+				note = "действие содержит аргументы запуска";
+				return TaskState.Broken;
+			}
+
+			if ((int)definition.Principal.LogonType != InteractiveToken ||
+				(int)definition.Principal.RunLevel != HighestRunLevel)
+			{
+				note = "ожидался интерактивный запуск с повышением";
+				return TaskState.Broken;
+			}
+
+			dynamic triggers = definition.Triggers;
+			var triggersCount = (int)triggers.Count;
+			if (triggersCount > 1 || (triggersCount == 1 && (int)triggers[1].Type != LogonTrigger))
+			{
+				note = "ожидался один триггер входа";
+				return TaskState.Broken;
+			}
+			if (triggersCount == 1)
+			{
+				string triggerUser = triggers[1].UserId;
+				if (string.IsNullOrWhiteSpace(triggerUser) || !isCurrentUser(triggerUser))
+				{
+					note = "триггер входа настроен для другой учётной записи";
+					return TaskState.Broken;
+				}
+			}
+			if (!(bool)task.Enabled || triggersCount == 0 || !(bool)triggers[1].Enabled)
+			{
+				note = "задача или её триггер входа отключены";
 				return TaskState.Disabled;
 			}
 			return TaskState.Ours;
@@ -170,21 +223,7 @@ internal static class Autostart
 		}
 	}
 
-	private static bool HasLogonTrigger(dynamic definition)
-	{
-		try
-		{
-			dynamic triggers = definition.Triggers;
-			for (var i = 1; i <= triggers.Count; i++)
-			{
-				dynamic trigger = triggers[i];
-				if ((int)trigger.Type != LogonTrigger) continue;
-				if ((bool)trigger.Enabled) return true;
-			}
-			return false;
-		}
-		catch (Exception) { return true; }   // cannot tell — do not call a working task broken
-	}
+	internal static bool CanDelete(TaskState state) => state is TaskState.Ours or TaskState.Disabled;
 
 	private static bool IsCurrentUser(string principal)
 	{
@@ -258,7 +297,8 @@ internal static class Autostart
 			return false;
 		}
 
-		var state = State(out var command, out _);
+		var state = State(out var command, out var reason);
+		if (state is TaskState.Unreadable or TaskState.Broken) { error = reason; return false; }
 		if (state == TaskState.Foreign && !replaceForeign)
 		{
 			error =
@@ -273,7 +313,8 @@ internal static class Autostart
 			dynamic service = Service();
 			if (service is null) { error = "планировщик заданий недоступен (Schedule.Service)"; return false; }
 			dynamic folder = service.GetFolder("\\");
-			folder.RegisterTask(TaskName, TaskXml(), CreateOrUpdate, null, null, InteractiveToken, null);
+			folder.RegisterTask(TaskName, TaskXml(), state == TaskState.None ? CreateTask : UpdateTask,
+								 null, null, InteractiveToken, null);
 			// Read back: RegisterTask succeeding is not the same as a task that will start, and the
 			// menu tick has to follow what the scheduler actually holds.
 			var after = State(out _, out var note);
@@ -288,18 +329,14 @@ internal static class Autostart
 		}
 	}
 
-	/// <param name="evenIfForeign">
-	/// True to delete a task that starts another file or belongs to another account. Removing one
-	/// installation used to delete the task of another: the name is shared, and the code knew the
-	/// task pointed elsewhere and deleted it anyway.
-	/// </param>
-	public static bool Disable(bool evenIfForeign, out string error)
+public static bool Disable(out string error)
 	{
 		error = null;
-		var state = State(out var command, out _);
-		if (state == TaskState.Foreign && !evenIfForeign)
+		var state = State(out _, out var reason);
+		if (state == TaskState.None) return true;
+		if (!CanDelete(state))
 		{
-			error = $"задача «{TaskName}» запускает {command ?? "другую программу"} — она оставлена на месте";
+			error = $"задача «{TaskName}» оставлена: {reason}";
 			return false;
 		}
 		try
@@ -329,13 +366,27 @@ internal static class Autostart
 			if (shellType is null) { error = "WScript.Shell недоступен"; return false; }
 
 			dynamic shell = Activator.CreateInstance(shellType);
+			if (File.Exists(path) && !string.Equals(ShortcutTarget(path), ExePath, StringComparison.OrdinalIgnoreCase))
+			{
+				path = Path.Combine(folder, "TrayMon (эта установка).lnk");
+				if (File.Exists(path) && !string.Equals(ShortcutTarget(path), ExePath, StringComparison.OrdinalIgnoreCase))
+				{
+					error = "оба имени ярлыка уже заняты другой установкой";
+					return false;
+				}
+			}
 			dynamic link = shell.CreateShortcut(path);
 			link.TargetPath = ExePath;
+			link.Arguments = "";
 			link.WorkingDirectory = Path.GetDirectoryName(ExePath);
 			link.Description = "TrayMon — датчики машины в области уведомлений";
 			link.IconLocation = ExePath + ",0";
 			link.Save();
-			return true;
+			dynamic saved = shell.CreateShortcut(path);
+			if (string.Equals((string)saved.TargetPath, ExePath, StringComparison.OrdinalIgnoreCase) &&
+				string.IsNullOrEmpty((string)saved.Arguments)) return true;
+			error = "параметры созданного ярлыка не подтверждены";
+			return false;
 		}
 		catch (Exception ex)
 		{
@@ -369,31 +420,31 @@ internal static class Autostart
 				report.Add("Задача планировщика: прочитать не удалось — " + note);
 				break;
 			case TaskState.Foreign:
-				// Not ours to remove. It used to be deleted regardless, so uninstalling one copy
-				// silently disabled the autostart of another installation or another user.
-				report.Add($"Задача планировщика оставлена: она запускает {command ?? "другую программу"}");
+			case TaskState.Broken:
+				report.Add("Задача планировщика оставлена: " + note);
 				break;
 			default:
-				report.Add(Disable(evenIfForeign: false, out var taskError)
+				report.Add(Disable(out var taskError)
 					? "Задача планировщика удалена"
 					: "Задача планировщика: " + taskError);
 				break;
 		}
 
-		try
+foreach (var shortcut in new[] { ShortcutPath, Path.Combine(Path.GetDirectoryName(ShortcutPath), "TrayMon (эта установка).lnk") })
 		{
-			// Deleted only when it is proven ours. An unreadable target or an unknown own path used to
-			// fall through to the delete — the very case the "not proof" rule below is about.
-			if (!File.Exists(ShortcutPath)) report.Add("Ярлыка на рабочем столе не было");
-			else if (ShortcutTarget(ShortcutPath) is not { } target)
-				report.Add("Ярлык на рабочем столе оставлен: не удалось прочитать, куда он указывает");
-			else if (ExePath is null)
-				report.Add($"Ярлык на рабочем столе оставлен: путь к TrayMon.exe неизвестен, сверить не с чем ({target})");
-			else if (!string.Equals(target, ExePath, StringComparison.OrdinalIgnoreCase))
-				report.Add($"Ярлык на рабочем столе оставлен: он указывает на {target}");
-			else { File.Delete(ShortcutPath); report.Add("Ярлык на рабочем столе удалён"); }
+			try
+			{
+				if (!File.Exists(shortcut)) continue;
+				if (ExePath is not null &&
+					string.Equals(ShortcutTarget(shortcut), ExePath, StringComparison.OrdinalIgnoreCase))
+				{
+					File.Delete(shortcut);
+					report.Add("Ярлык удалён: " + Path.GetFileName(shortcut));
+				}
+				else report.Add("Ярлык оставлен: принадлежность этой установке не подтверждена (" + Path.GetFileName(shortcut) + ")");
+			}
+			catch (Exception ex) { report.Add("Ярлык: " + ex.Message); }
 		}
-		catch (Exception ex) { report.Add("Ярлык: " + ex.Message); }
 
 		report.Add(ForgetTrayPositions());
 
@@ -457,10 +508,10 @@ internal static class Autostart
 			if (root is null) return "Позиции значков: этой версии Windows такого ключа нет — чистить нечего";
 			foreach (var name in root.GetSubKeyNames())
 			{
-				string exe;
+
 				using (var item = root.OpenSubKey(name))
-					exe = item?.GetValue("ExecutablePath") as string;
-				if (!string.Equals(Expand(exe), ExePath, StringComparison.OrdinalIgnoreCase)) continue;
+					if (!MatchesTrayRegistration(item?.GetValue("ExecutablePath") as string,
+												 item?.GetValue("IconGuid"), ExePath)) continue;
 				root.DeleteSubKeyTree(name, throwOnMissingSubKey: false);
 				removed++;
 			}
@@ -474,6 +525,14 @@ internal static class Autostart
 	}
 
 	/// <summary>Turns "{known-folder GUID}\rest\of\path" into a real path; anything else is returned as is.</summary>
+	internal static bool MatchesTrayRegistration(string pathValue, object guidValue, string executable)
+	{
+		if (executable is null || !string.Equals(Expand(pathValue), executable, StringComparison.OrdinalIgnoreCase))
+			return false;
+		if (guidValue is byte[] { Length: 16 } bytes) return TrayApp.OwnsIconGuid(new Guid(bytes));
+		return Guid.TryParse(guidValue as string, out var guid) && TrayApp.OwnsIconGuid(guid);
+	}
+
 	private static string Expand(string stored)
 	{
 		if (string.IsNullOrEmpty(stored) || stored[0] != '{') return stored;

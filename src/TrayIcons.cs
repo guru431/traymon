@@ -432,6 +432,16 @@ public sealed class TrayValueIcon : IDisposable
 		version.uVersion = NOTIFYICON_VERSION_4;
 		_version4 = Shell_NotifyIcon(NIM_SETVERSION, ref version);
 		_checkSize = true;
+		if (!_sizeWasFallback) return;
+		// A versioned source may leave its new icon untouched until the next sample.
+		// Now that Explorer knows its identity, correct any provisional size at once.
+		var side = TargetSide();
+		if (_sizeWasFallback) return;
+		_checkSize = false;
+		_requestedSide = side;
+		if (side == _side) return;
+		_forceRedraw = true;
+		Update(_lastDrawn, _level, _lastTip);
 	}
 
 	private NotifyIconData NewData() => new()
@@ -469,9 +479,12 @@ public sealed class TrayValueIcon : IDisposable
 		return Shell_NotifyIconGetRect(ref id, out rect) == 0;
 	}
 
+	private bool _sizeWasFallback;
+
 	private int TargetSide()
 	{
-		var window = TryRect(out var rect)
+		_sizeWasFallback = !TryRect(out var rect);
+		var window = !_sizeWasFallback
 			? WindowFromPoint(new Point((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2))
 			: FindWindow("Shell_TrayWnd", null);
 		var dpi = GetDpiForWindow(window);

@@ -1,0 +1,5 @@
+<RunSettings>
+  <RunConfiguration>
+    <TestSessionTimeout>60000</TestSessionTimeout>
+  </RunConfiguration>
+</RunSettings>

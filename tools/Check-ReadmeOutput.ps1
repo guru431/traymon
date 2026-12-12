@@ -40,6 +40,11 @@ function Get-Labels([string[]]$lines) {
     foreach ($line in $lines) {
         if ($line -notmatch '\S') { continue }
         $text = $line.Trim()
+        if ($text -match '^GPU\s+(?<index>\d+)(?:\s+(?<part>mem|fan)\b)?\s+(?:[-–—]|\d)') {
+            $labels += ('GPU N ' + $Matches['part']).Trim()
+            continue
+        }
+        if ($text -match '^GPU\s+no NVIDIA driver') { $labels += 'GPU'; continue }
         # Подпись: до двоеточия либо до первого двойного пробела.
         if ($text -match '^([^:]{1,30}):') { $label = $Matches[1] }
         else { $label = ($text -split '\s{2,}')[0] }
@@ -65,6 +70,23 @@ function Get-Labels([string[]]$lines) {
         if ($label) { $labels += $label }
     }
     $labels | Sort-Object -Unique
+}
+
+function Get-GpuContractErrors([string[]]$lines) {
+    $parts = @{}
+    foreach ($line in $lines) {
+        if ($line.Trim() -match '^GPU\s+(?<index>\d+)(?:\s+(?<part>mem|fan)\b)?\s+[-–—\d]') {
+            $index = $Matches['index']
+            if (-not $parts.ContainsKey($index)) { $parts[$index] = @() }
+            $part = if ($Matches['part']) { $Matches['part'] } else { 'core' }
+            $parts[$index] += $part
+        }
+    }
+    foreach ($index in $parts.Keys) {
+        foreach ($part in @('core', 'mem', 'fan')) {
+            if (@($parts[$index] | Where-Object { $_ -eq $part }).Count -ne 1) { "GPU $($index): $part" }
+        }
+    }
 }
 
 function Get-CodeBlocks([string[]]$lines, [string]$source) {
@@ -124,12 +146,14 @@ $stale = $fromDocs | Where-Object { $_ -notin $fromCode }
 # Строки, которых на конкретной машине может не быть: нет карты NVIDIA, нет ИБП, нет RAID,
 # нет батареи, запуск без прав администратора. Их отсутствие в выводе — не расхождение
 # с документом.
-$optional = @('GPU', 'GPU N mem', 'GPU N fan', 'raid', 'ups', 'disk', 'fan', 'battery',
+$optional = @('GPU', 'GPU N', 'GPU N mem', 'GPU N fan', 'raid', 'ups', 'disk', 'fan', 'battery',
               'ring-N device', 'ring-N')
 $stale = $stale | Where-Object { $_ -notin $optional }
 $missing = $missing | Where-Object { $_ -notin $optional }
 
-$failed = $false
+$gpuErrors = @(Get-GpuContractErrors $output)
+$failed = $gpuErrors.Count -gt 0
+if ($failed) { Write-Host ("Неполный комплект строк GPU: " + ($gpuErrors -join ", ")) -ForegroundColor Yellow }
 if ($missing) {
     Write-Host "`nЕсть в выводе, нет в README:" -ForegroundColor Yellow
     $missing | ForEach-Object { Write-Host "  $_" }

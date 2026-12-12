@@ -54,6 +54,25 @@ public sealed class ReadmeOutputTests
 			$labels = Get-IconLabels @('icons: 1 shown of 1 known   ticks: 1   errors: 0',
 			    '  on 01 disk.old-id 42 норма Disk')
 			if (-not ($labels | Where-Object { $_ -like '?? *' })) { throw 'Legacy identifiers accepted' }
+
+			foreach ($name in @('Get-Labels', 'Get-GpuContractErrors')) {
+			    $definition = $ast.Find({ param($node)
+			        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+			    }, $true)
+			    . ([scriptblock]::Create($definition.Extent.Text))
+			}
+			$noSensors = @('GPU      no NVIDIA driver', 'raid     no answer over CSMI', 'ups      no answer over SNMP')
+			if (@(Get-GpuContractErrors $noSensors).Count) { throw 'A GPU is optional' }
+			$twoCards = @('GPU 0     9 %    50 C', 'GPU 0 mem  68 %', 'GPU 0 fan  200 rpm',
+			    'GPU 1     10 %    51 C', 'GPU 1 mem — %', 'GPU 1 fan 1234 rpm')
+			if (@(Get-GpuContractErrors $twoCards).Count) { throw 'Complete GPU rows rejected' }
+			if (@(Get-GpuContractErrors $twoCards[0..4]).Count -ne 1) { throw 'Missing GPU fan row accepted' }
+			$partial = @('raid      — C   Disk <serial>   health FAILING_NOW',
+			    'ups      — %    on battery, 3 min left, load — %')
+			$labels = Get-Labels ($twoCards + $partial)
+			foreach ($label in @('GPU N', 'GPU N mem', 'GPU N fan', 'raid', 'ups')) {
+			    if ($label -notin $labels) { throw "Missing $label" }
+			}
 			""";
 		var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
 			"WindowsPowerShell", "v1.0", "powershell.exe"))

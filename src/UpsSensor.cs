@@ -157,17 +157,35 @@ public sealed class UpsSensor
 		Present = true;
 		var ticks = InRange(Number(answer, RunTimeOid), 0, 100 * 60 * 60 * 100);   // up to 100 hours
 		var status = InRange(Number(answer, StatusOid), 1, 255);
+		var charge = InRange(Number(answer, CapacityOid), 0, 100);
+		var load = InRange(Number(answer, LoadOid), 0, 200);
+		var replacement = ReplacementState(Number(answer, ReplaceOid));
+		var missing = new List<string>(5);
+		ExplainMissing(CapacityOid, "заряд", charge.HasValue);
+		ExplainMissing(RunTimeOid, "остаток времени", ticks.HasValue);
+		ExplainMissing(StatusOid, "режим питания", status.HasValue && status is >= 2 and <= 17);
+		ExplainMissing(LoadOid, "нагрузка", load.HasValue);
+		ExplainMissing(ReplaceOid, "замена батареи", replacement.HasValue);
+
+		void ExplainMissing(string oid, string field, bool valid)
+		{
+			if (valid) return;
+			var reason = _dropped.Contains(oid) ? "не поддерживается" : !answer.ContainsKey(oid) ? "поле отсутствует в ответе" :
+				Number(answer, oid).HasValue ? "значение вне поддерживаемого диапазона" : "неизвестный тип или пустое значение";
+			missing.Add(field + ": " + reason);
+		}
 		r.Ups = new UpsReading
 		{
 			Answered = true,
 			// Range-checked, not merely parsed. A gauge of -1 or 200 is not a charge, and it went
 			// straight onto the plate and into the five-minute window as if it had been measured;
 			// the parser only ever asked whether the bytes were an integer.
-			Charge = InRange(Number(answer, CapacityOid), 0, 100),
+			Charge = charge,
 			RunTimeMin = ticks.HasValue ? ticks.Value / 6000.0 : null,   // hundredths of a second → minutes
-			Load = InRange(Number(answer, LoadOid), 0, 200),
+			Load = load,
 			Status = status.HasValue ? (int)status.Value : null,
-			NeedsNewBattery = ReplacementState(Number(answer, ReplaceOid)),
+			NeedsNewBattery = replacement,
+			MissingFields = missing.ToArray(),
 		};
 	}
 

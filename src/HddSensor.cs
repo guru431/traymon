@@ -100,7 +100,7 @@ public sealed class HddSensor
 	/// </summary>
 	public List<RaidDisk> ReadAll()
 	{
-		if (Interlocked.Exchange(ref _rediscover, 0) != 0) _devices = null;
+		var requested = Interlocked.Exchange(ref _rediscover, 0) != 0;
 		var disks = new List<RaidDisk>();
 		if (!Available)
 		{
@@ -117,12 +117,14 @@ public sealed class HddSensor
 		// вернул не JSON" stayed in the tooltip after the controller was simply gone.
 		LastError = null;
 
-		if (_devices is null || Environment.TickCount64 - _discoveredAt > RediscoverAfterMs)
+		if (requested || _devices is null || Environment.TickCount64 - _discoveredAt > RediscoverAfterMs)
 		{
-			_devices = Discover();
+			var discovered = Discover();
+			if (discovered is null) { AsleepUnseen = 0; _discoveredAt = long.MinValue / 2; return disks; }
+			_devices = discovered;
 			_discoveredAt = Environment.TickCount64;
 			// A port absent from this scan no longer proves the cached disk's identity.
-			var present = _devices.Select(d => d.Device).ToHashSet(StringComparer.OrdinalIgnoreCase);
+			var present = _devices.Select(d => PortKey(d.Device, d.Type)).ToHashSet(StringComparer.OrdinalIgnoreCase);
 			foreach (var device in _lastAwake.Keys.Where(d => !present.Contains(d)).ToArray())
 				_lastAwake.Remove(device);
 		}
@@ -138,7 +140,12 @@ public sealed class HddSensor
 			// -n standby,0 leaves a sleeping HDD asleep: waking a parked drive every ten minutes
 			// to read its temperature costs the drive far more than the reading is worth.
 			using var json = RunJson($"-j -H -A -i -n standby,0 -d {type} {device}");
-			if (json is null) continue;
+			if (json is null || json.RootElement.ValueKind != JsonValueKind.Object)
+			{
+				LastError ??= "неполный ответ smartctl для " + device;
+				continue;
+			}
+			var port = PortKey(device, type);
 
 			var root = json.RootElement;
 			// smartctl checks the power mode before anything else and stops there: no identity, no
@@ -148,8 +155,8 @@ public sealed class HddSensor
 			if (Sleeping(root))
 			{
 				asleep++;
-				if (!_lastAwake.TryGetValue(device, out var last)) { unseen++; continue; }
-				answers.Add((Key(last.Serial, device), last with { Temp = null, Asleep = true }));
+				if (!_lastAwake.TryGetValue(port, out var last)) { unseen++; continue; }
+				answers.Add((last.SourceKey, last with { Temp = null, Asleep = true }));
 				continue;
 			}
 
@@ -159,15 +166,20 @@ public sealed class HddSensor
 			// is: a disk whose firmware reports no temperature used to be dropped here — before the
 			// SMART verdict was even looked at — so a failing disk produced no icon, no red plate
 			// and no event.
-			if (temp is null && health.Length == 0) continue;
+			if (temp is null && health.Length == 0)
+			{
+				LastError ??= "нет температуры и вердикта SMART для " + device;
+				continue;
+			}
 
 			var serial = Text(root, "serial_number") ?? "";
 			var name = Text(root, "model_name") ?? Text(root, "device_model") ?? "RAID disk";
-			var disk = new RaidDisk(name.Trim(), temp, serial, health);
-			_lastAwake[device] = disk;
-			answers.Add((Key(serial, device), disk));
+			var disk = new RaidDisk(name.Trim(), temp, serial, health) { Port = port };
+			_lastAwake[port] = disk;
+			answers.Add((disk.SourceKey, disk));
 		}
 		disks = Distinct(answers);
+		if (disks.Any(d => d.ConflictingHealth)) LastError = "разные вердикты SMART для одного серийного номера";
 
 		// Nothing answered: the controller or the disks changed, so look again next time. A disk
 		// that answered "asleep" did answer — rescanning for it would only cost another run.
@@ -177,7 +189,7 @@ public sealed class HddSensor
 		return disks;
 	}
 
-	private static string Key(string serial, string device) => string.IsNullOrEmpty(serial) ? device : serial;
+	private static string PortKey(string device, string type) => Uri.EscapeDataString(type) + "/" + Uri.EscapeDataString(device);
 
 	/// <summary>
 	/// One entry per disk, in port order: the same disk answering on another port is dropped, and a
@@ -187,11 +199,20 @@ public sealed class HddSensor
 	/// </summary>
 	internal static List<RaidDisk> Distinct(List<(string Key, RaidDisk Disk)> answers)
 	{
-		var awake = answers.Where(a => !a.Disk.Asleep).Select(a => a.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-		var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-		var disks = new List<RaidDisk>();
-		foreach (var (key, disk) in answers)
-			if ((!disk.Asleep || !awake.Contains(key)) && seen.Add(key)) disks.Add(disk);
+var disks = new List<RaidDisk>();
+		foreach (var group in answers.GroupBy(a => a.Key, StringComparer.OrdinalIgnoreCase))
+		{
+			var live = group.Select(a => a.Disk).Where(d => !d.Asleep).ToArray();
+			if (live.Length == 0) { disks.Add(group.First().Disk); continue; }
+			var failed = live.FirstOrDefault(d => Failing(d.Health));
+			var healthy = live.Any(d => !string.IsNullOrEmpty(d.Health) && !Failing(d.Health));
+			disks.Add(live[0] with
+			{
+				Temp = live.Max(d => d.Temp),
+				Health = failed?.Health ?? (healthy ? "PASSED" : ""),
+				ConflictingHealth = failed is not null && healthy,
+			});
+		}
 		return disks;
 	}
 
@@ -208,7 +229,7 @@ public sealed class HddSensor
 		if (root.TryGetProperty("power_mode", out var mode) && Text(mode, "name") is { } name &&
 			(name.StartsWith("STANDBY", StringComparison.OrdinalIgnoreCase) ||
 			 name.StartsWith("SLEEP", StringComparison.OrdinalIgnoreCase))) return true;
-		if (!root.TryGetProperty("smartctl", out var tool) || !tool.TryGetProperty("messages", out var messages) ||
+		if (!root.TryGetProperty("smartctl", out var tool) || tool.ValueKind != JsonValueKind.Object || !tool.TryGetProperty("messages", out var messages) ||
 			messages.ValueKind != JsonValueKind.Array) return false;
 		foreach (var message in messages.EnumerateArray())
 		{
@@ -278,29 +299,33 @@ public sealed class HddSensor
 	private static string Health(JsonElement root)
 	{
 		if (!root.TryGetProperty("smart_status", out var status)) return "";
-		if (!status.TryGetProperty("passed", out var passed)) return "";
-		return passed.ValueKind == JsonValueKind.True ? "PASSED" : "FAILING_NOW";
+		if (status.ValueKind != JsonValueKind.Object || !status.TryGetProperty("passed", out var passed)) return "";
+		return passed.ValueKind switch { JsonValueKind.True => "PASSED", JsonValueKind.False => "FAILING_NOW", _ => "" };
 	}
 
 	private static string Text(JsonElement root, string name) =>
-		root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+		root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
 			? value.GetString()
 			: null;
 
 	private static double? Nested(JsonElement root, string outer, string inner)
 	{
 		if (!root.TryGetProperty(outer, out var section)) return null;
-		if (!section.TryGetProperty(inner, out var value)) return null;
-		return value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var d) ? d : null;
+		if (section.ValueKind != JsonValueKind.Object || !section.TryGetProperty(inner, out var value)) return null;
+		return value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var d) && double.IsFinite(d) ? d : null;
 	}
 
 	private List<(string Device, string Type)> Discover()
 	{
 		var found = new List<(string, string)>();
 		using var json = RunJson("-j " + _scanArgs);
-		if (json is null) return found;
-		if (!json.RootElement.TryGetProperty("devices", out var devices) ||
-			devices.ValueKind != JsonValueKind.Array) return found;
+		if (json is null || json.RootElement.ValueKind != JsonValueKind.Object ||
+			!json.RootElement.TryGetProperty("devices", out var devices) ||
+			devices.ValueKind != JsonValueKind.Array)
+		{
+			LastError ??= "smartctl не подтвердил перечень портов";
+			return null;
+		}
 		foreach (var device in devices.EnumerateArray())
 		{
 			var name = Text(device, "name");

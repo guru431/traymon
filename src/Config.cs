@@ -13,6 +13,7 @@ public sealed class IconSettings
 	/// reading a setting on every tick cannot grow the dictionary or the file on disk.
 	/// </summary>
 	internal static readonly IconSettings Default = new();
+	internal IconSettings Copy() => (IconSettings)MemberwiseClone();
 
 	public bool Enabled { get; set; } = true;
 
@@ -192,7 +193,7 @@ public sealed class NetSettings
 		var bestLength = 0;
 		foreach (var (pattern, mbit) in Bandwidth)
 		{
-			if (string.IsNullOrWhiteSpace(pattern) || !(mbit > 0) || pattern.Length <= bestLength) continue;
+			if (string.IsNullOrWhiteSpace(pattern) || (!double.IsFinite(mbit) || mbit <= 0) || pattern.Length <= bestLength) continue;
 			if (!adapter.Contains(pattern, StringComparison.OrdinalIgnoreCase)) continue;
 			best = mbit;
 			bestLength = pattern.Length;
@@ -313,6 +314,9 @@ public sealed class LogSettings
 /// </summary>
 public sealed class Config : IGuidStore
 {
+	[JsonPropertyName("$schema")]
+	public string SchemaReference { get; set; }
+
 	// Lenient on the way in, strict on the way out. This file is one the README invites people
 	// to edit by hand, and the strict defaults silently dropped whatever did not match exactly:
 	// a lower-case "warn" was ignored and then erased by the next Save, and a trailing comma or
@@ -393,6 +397,10 @@ public sealed class Config : IGuidStore
 	/// <summary>What was dropped, by <see cref="Validate"/> on reading and by
 	/// <see cref="KeepInOrder"/> once the built-in half of a threshold pair is known.</summary>
 	private readonly List<string> _skipped = new();
+	private byte[] _fileVersion;
+	private Dictionary<string, Dictionary<string, string>> _slotsAtRead = new();
+	internal bool FromFile => _fileVersion is not null;
+	internal Action BeforeReplace;
 
 	/// <summary>Write time of the file this object was read from, so an edit made behind our
 	/// back can be noticed instead of being silently overwritten.</summary>
@@ -405,7 +413,7 @@ public sealed class Config : IGuidStore
 	{
 		get
 		{
-			try { return File.Exists(Path) && File.GetLastWriteTimeUtc(Path) != Stamp; }
+			try { return File.Exists(Path) ? File.GetLastWriteTimeUtc(Path) != Stamp : FromFile; }
 			catch (Exception) { return false; }
 		}
 	}
@@ -423,6 +431,16 @@ public sealed class Config : IGuidStore
 	/// </remarks>
 	[JsonIgnore]
 	public bool MustReadBeforeWrite => ChangedOnDisk || (LoadError is not null && File.Exists(Path));
+
+	internal bool ContentChanged() => !SameVersion(_fileVersion, FileVersion(Path));
+
+	private static byte[] Hash(byte[] bytes) => System.Security.Cryptography.SHA256.HashData(bytes);
+	private static bool SameVersion(byte[] a, byte[] b) => a == b || (a is not null && b is not null && a.AsSpan().SequenceEqual(b));
+	private static byte[] FileVersion(string file)
+	{
+		try { return Hash(File.ReadAllBytes(file)); }
+		catch (FileNotFoundException) { return null; }
+	}
 
 	/// <summary>
 	/// Reads the file at startup, and moves an unreadable one aside so the next Save does not
@@ -449,7 +467,10 @@ public sealed class Config : IGuidStore
 				// the stamp was that save's own write time, the edit counted as already seen, and the
 				// next Save went over it — the loss the stamp is there to prevent.
 				var stamp = File.GetLastWriteTimeUtc(Path);
-				var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(Path), JsonOptions) ?? new Config();
+				var bytes = File.ReadAllBytes(Path);
+				using var reader = new StreamReader(new MemoryStream(bytes));
+				var config = JsonSerializer.Deserialize<Config>(reader.ReadToEnd(), JsonOptions) ?? new Config();
+				config._fileVersion = Hash(bytes);
 				// Any of these can be an explicit null in a hand-edited file, and a null Icons
 				// used to take the program down on the first tick rather than at load time.
 				config.Icons ??= new Dictionary<string, IconSettings>();
@@ -464,6 +485,7 @@ public sealed class Config : IGuidStore
 				foreach (var key in config.Slots.Where(p => p.Value is null).Select(p => p.Key).ToList())
 					config.Slots[key] = new Dictionary<string, string>(StringComparer.Ordinal);
 				config.Validate();
+				config.SnapshotSlots();
 				config.Stamp = stamp;
 				return config;
 			}
@@ -529,16 +551,16 @@ public sealed class Config : IGuidStore
 			// unreachable constant into both thresholds, and files written by those versions still
 			// carry it. It is not a broken value — it is an instruction, and throwing it away
 			// switched the highlight back *on* for icons somebody had deliberately silenced.
-			if (s.Warn >= Alarm.Never && s.Crit >= Alarm.Never)
+			if (s.Warn == Alarm.Never && s.Crit == Alarm.Never)
 			{
 				s.Alerts ??= false;
 				s.Warn = null;
 				s.Crit = null;
 				_dirty = true;   // rewrite the file in the current spelling when it is next saved
-				continue;
 			}
 
-			if (!Sane(s.Warn) || !Sane(s.Crit) || (s.Warn.HasValue && s.Crit.HasValue && s.Warn >= s.Crit))
+			var limit = id is "ups" or "battery" ? 100 : 1e6;
+			if (!Sane(s.Warn, limit) || !Sane(s.Crit, limit) || (s.Warn.HasValue && s.Crit.HasValue && s.Warn >= s.Crit))
 			{
 				if (s.Warn.HasValue || s.Crit.HasValue) _skipped.Add(id + ": пороги");
 				s.Warn = null;
@@ -550,6 +572,15 @@ public sealed class Config : IGuidStore
 				if (s.WarnGb.HasValue || s.CritGb.HasValue) _skipped.Add(id + ": пороги в ГБ");
 				s.WarnGb = null;
 				s.CritGb = null;
+			}
+		}
+
+		if (Net.Bandwidth is { } bandwidth)
+		{
+			foreach (var invalid in bandwidth.Where(p => !double.IsFinite(p.Value) || p.Value <= 0).ToArray())
+			{
+				bandwidth.Remove(invalid.Key);
+				_skipped.Add("Net.Bandwidth." + invalid.Key);
 			}
 		}
 
@@ -596,6 +627,40 @@ public sealed class Config : IGuidStore
 	/// real history away at the first save, and two sources of one pool kept each other's GUID, with
 	/// the tray position and visibility that go with it.
 	/// </remarks>
+	private void SnapshotSlots() =>
+		_slotsAtRead = Slots.ToDictionary(p => p.Key, p => new Dictionary<string, string>(p.Value));
+
+	internal void MergeSlotsFrom(Config previous)
+	{
+		foreach (var (pool, baseline) in previous._slotsAtRead)
+		{
+			var memory = previous.Pool(pool, create: false);
+			var disk = Pool(pool, create: false);
+			if (disk is null) continue;
+			foreach (var (key, oldGuid) in baseline)
+			{
+				if (memory?.ContainsKey(key) == true) continue;
+				if (disk.TryGetValue(key, out var current) && string.Equals(oldGuid, current, StringComparison.OrdinalIgnoreCase))
+					((IGuidStore)this).Remove(pool, key);
+			}
+		}
+
+		// Replaying unchanged rows would restore an assignment a different process released.
+		foreach (var (pool, table) in previous.Slots)
+		{
+			var baseline = previous._slotsAtRead.GetValueOrDefault(pool);
+			foreach (var (key, guid) in table)
+			{
+				if (baseline?.GetValueOrDefault(key) == guid) continue;
+				var known = Pool(pool, create: false);
+				if (known is not null && (known.ContainsKey(key) ||
+					known.Values.Contains(guid, StringComparer.OrdinalIgnoreCase))) continue;
+				Pool(pool, create: true)[key] = guid;
+				_dirty = true;
+			}
+		}
+	}
+
 	internal void AddSlotsFrom(Dictionary<string, Dictionary<string, string>> memory)
 	{
 		foreach (var (pool, table) in memory)
@@ -614,8 +679,8 @@ public sealed class Config : IGuidStore
 	}
 
 	/// <summary>A threshold has to be a finite number in a range a metric can reach.</summary>
-	internal static bool Sane(double? value) =>
-		!value.HasValue || (double.IsFinite(value.Value) && value.Value is >= 0 and <= 1e6);
+	internal static bool Sane(double? value, double maximum = 1e6) =>
+		!value.HasValue || (double.IsFinite(value.Value) && value.Value >= 0 && value.Value <= maximum);
 
 	/// <summary>Moves an unreadable file aside so the user still has it, and says where it went.</summary>
 	private static string Keep(Exception ex)
@@ -649,40 +714,94 @@ public sealed class Config : IGuidStore
 	/// metadata, so the rename can reach the disk while the bytes it points at are still in the
 	/// cache — which is the same half-written file the temporary was there to prevent.
 	/// </summary>
-	public bool Save(out string error)
+public bool Save(out string error) => Save(out error, out _);
+
+	internal bool Save(out string error, out bool changed)
 	{
 		error = null;
-		var temp = Path + ".tmp";
+		changed = false;
+		var suffix = Guid.NewGuid().ToString("N");
+		var temp = Path + "." + suffix + ".tmp";
+		var displaced = Path + "." + suffix + ".conflict";
 		try
 		{
-			var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(this, JsonOptions));
-			using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None,
-											   4096, FileOptions.WriteThrough))
+			var pathId = Convert.ToHexString(Hash(System.Text.Encoding.UTF8.GetBytes(Path.ToUpperInvariant())));
+			using var mutex = new Mutex(false, @"Global\TrayMon.Settings." + pathId);
+			var locked = false;
+			try
 			{
-				stream.Write(bytes, 0, bytes.Length);
-				stream.Flush(flushToDisk: true);
+				try { locked = mutex.WaitOne(TimeSpan.FromSeconds(1)); }
+				catch (AbandonedMutexException) { locked = true; }
+				if (!locked) throw new IOException("другая копия TrayMon сохраняет настройки");
+				var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(this, JsonOptions));
+				using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+												   4096, FileOptions.WriteThrough))
+				{
+					stream.Write(bytes);
+					stream.Flush(flushToDisk: true);
+				}
+				var version = FileVersion(Path);
+				if (!SameVersion(_fileVersion, version) && !(version is null && !File.Exists(Path)))
+				{
+					changed = true;
+					error = "TrayMon.json изменился во время сохранения";
+					return false;
+				}
+
+				// Record our temporary file's stamp, even if an editor saves again immediately.
+				var stamp = File.GetLastWriteTimeUtc(temp);
+				var written = Hash(bytes);
+				BeforeReplace?.Invoke();
+				if (version is null)
+				{
+					try { File.Move(temp, Path); }
+					catch (IOException) when (File.Exists(Path))
+					{
+						changed = true;
+						error = "TrayMon.json создан во время сохранения";
+						return false;
+					}
+				}
+				else
+				{
+					File.Replace(temp, Path, displaced);
+					// Windows has no content-conditional replace. Keep the actual displaced file
+					// if a writer slipped in between our comparison and the atomic replacement.
+					if (!SameVersion(version, FileVersion(displaced)))
+					{
+						error = "параллельная версия настроек сохранена в " + System.IO.Path.GetFileName(displaced);
+						if (SameVersion(written, FileVersion(Path)))
+						{
+							var rollback = Path + "." + suffix + ".rollback";
+							File.Replace(displaced, Path, rollback);
+							if (SameVersion(written, FileVersion(rollback)))
+							{
+								File.Delete(rollback);
+								changed = true;
+								error = "TrayMon.json изменился во время сохранения";
+							}
+							else error = "ещё одна параллельная версия сохранена в " + System.IO.Path.GetFileName(rollback);
+						}
+						return false;
+					}
+					File.Delete(displaced);
+				}
+				_fileVersion = written;
+				SnapshotSlots();
+				Stamp = stamp;
+				return true;
 			}
-			// Another writer can create the destination after Exists returned false.
-			if (!File.Exists(Path)) File.Move(temp, Path, overwrite: true);
-			else
-			{
-				// Replace first: it keeps what the old file carried, its ACL and owner among them.
-				// But it can fail half way — ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 leaves the old file
-				// renamed and nothing under this name — and a redirector need not do what it asks.
-				// The catch below then deleted the only complete copy of the new settings. A plain
-				// replacing rename puts them in place in either case; where the file is locked it
-				// fails too, and that is reported.
-				try { File.Replace(temp, Path, null); }
-				catch (IOException) { File.Move(temp, Path, overwrite: true); }
-			}
-			Stamp = File.GetLastWriteTimeUtc(Path);
-			return true;
+			finally { if (locked) mutex.ReleaseMutex(); }
 		}
 		catch (Exception ex)
 		{
 			error = ex.Message;
-			try { File.Delete(temp); } catch (Exception) { /* nothing left to do */ }
+			if (File.Exists(displaced)) error += "; предыдущий файл: " + System.IO.Path.GetFileName(displaced);
 			return false;
+		}
+		finally
+		{
+			try { File.Delete(temp); } catch (Exception) { /* The original is still at its own path or in the backup. */ }
 		}
 	}
 

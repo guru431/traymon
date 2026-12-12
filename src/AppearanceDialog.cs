@@ -13,6 +13,8 @@ internal sealed class AppearanceDialog : Form
 	private readonly Panel _preview;
 	private readonly Label _contrast;
 
+	internal Func<bool> ApplyDraft { get; set; }
+
 	internal string Plate => _defaultColor ? null : $"#{_plate.R:X2}{_plate.G:X2}{_plate.B:X2}";
 	internal string Ink => _ink.SelectedIndex switch { 1 => "light", 2 => "dark", _ => null };
 	internal string Theme => _theme.SelectedIndex switch { 1 => "light", 2 => "dark", _ => null };
@@ -56,13 +58,15 @@ internal sealed class AppearanceDialog : Form
 			new Label { Text = "Окна:", AutoSize = true, Padding = new Padding(0, 8, 0, 0) }, _theme });
 		layout.Controls.Add(choices);
 		layout.Controls.Add(new Label { Text = "Аварийная плашка временно заменяет обычный фон. Образцы — в настоящем размере.", AutoSize = true, MaximumSize = new Size(600, 0) });
-		_preview = new Panel { Dock = DockStyle.Fill, AutoScroll = true, AutoScrollMinSize = new Size(490, 205), AccessibleName = "Предпросмотр 16, 24 и 32 пикселя" };
+		_preview = new Panel { Dock = DockStyle.Fill, AutoScroll = true, AutoScrollMinSize = new Size(490, 205), AccessibleName = "Предпросмотр 16, 24 и 32 пикселя",
+			AccessibleDescription = "Норма без уголков. Предупреждение с уголком справа сверху. Критическое состояние с уголками справа сверху и слева снизу. Нет данных: серый фон и прочерк." };
 		_preview.Paint += (_, e) => PaintPreview(e.Graphics);
 		layout.Controls.Add(_preview);
-		_contrast = new Label { AutoSize = true, MaximumSize = new Size(600, 0) };
+		_contrast = new Label { AutoSize = true, MaximumSize = new Size(600, 0), LiveSetting = System.Windows.Forms.Automation.AutomationLiveSetting.Polite };
 		layout.Controls.Add(_contrast);
 		var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
-		var apply = new Button { Text = "Применить", AutoSize = true, DialogResult = DialogResult.OK };
+		var apply = new Button { Text = "Применить", AutoSize = true };
+		apply.Click += (_, _) => { if (ApplyDraft?.Invoke() ?? true) DialogResult = DialogResult.OK; };
 		var cancel = new Button { Text = "Отмена", AutoSize = true, DialogResult = DialogResult.Cancel };
 		var reset = new Button { Text = "По умолчанию", AutoSize = true };
 		// Reset this icon's colours; the window theme belongs to the whole application.
@@ -87,6 +91,7 @@ internal sealed class AppearanceDialog : Form
 		_contrast.Text = "Контраст (норма / жёлтый / красный / нет данных): " +
 			string.Join(" / ", ratios.Select(r => r.ToString("0.00", CultureInfo.InvariantCulture) + ":1")) +
 			(ratios.Any(r => r < 4.5) ? "\nМелкие цифры могут читаться плохо; попробуйте «Авто»." : "");
+		_contrast.AccessibilityObject.RaiseLiveRegionChanged();
 		_preview.Invalidate();
 	}
 

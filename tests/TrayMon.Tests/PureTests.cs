@@ -588,7 +588,7 @@ public sealed class DiskMergeTests
 	{
 		var merged = Program.Merge(
 			new List<DiskReading> { Driver("Samsung SSD 990 PRO 2TB", 47) },
-			new List<DiskReading> { Library("Samsung SSD 990 PRO", 46, 3) });
+			new List<DiskReading> { Library("Samsung SSD 990 PRO 2TB", 46, 3) });
 		var only = Assert.Single(merged);
 		Assert.Equal(47, only.Temp);          // the driver's temperature wins
 		Assert.Equal(3, only.WearPercent);    // the library's wear figure is carried over
@@ -699,9 +699,9 @@ public sealed class RaidDedupTests
 	}
 
 	[Fact]
-	public void OneDiskOnTwoPortsIsKeptOnce()
+	public void OneDiskOnTwoPortsIsKeptOnceWithTheHighestTemperature()
 	{
-		Assert.Equal(new[] { Awake }, HddSensor.Distinct(new() { ("WD-1", Awake), ("WD-1", Awake with { Temp = 35 }) }));
+		Assert.Equal(new[] { Awake with { Temp = 35 } }, HddSensor.Distinct(new() { ("WD-1", Awake), ("WD-1", Awake with { Temp = 35 }) }));
 		Assert.Equal(new[] { Asleep }, HddSensor.Distinct(new() { ("WD-1", Asleep), ("WD-1", Asleep) }));
 	}
 

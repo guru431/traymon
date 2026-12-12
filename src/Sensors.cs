@@ -30,6 +30,7 @@ public sealed record GpuReading(
 
 	/// <summary>At least one channel has zero RPM and its own nonzero duty request.</summary>
 	public bool DrivenFanStopped { get; init; }
+	public (double? Rpm, double? Duty)[] FanChannels { get; init; }
 }
 
 /// <summary>
@@ -44,6 +45,10 @@ public sealed record RaidDisk(string Name, double? Temp, string Serial, string H
 	/// read anything, so the name, serial and health are those of its last answer awake.
 	/// </summary>
 	public bool Asleep { get; init; }
+	internal string Port { get; init; }
+	internal bool ConflictingHealth { get; init; }
+	internal string SourceKey => string.IsNullOrWhiteSpace(Serial) ? "@port/" + Port :
+		Serial.StartsWith('@') ? "@" + Serial : Serial;
 }
 
 /// <summary>
@@ -90,6 +95,7 @@ public sealed class SlowReading
 	public static readonly SlowReading Empty = new();
 
 	public double? CpuTemp;
+	public string CpuPackage;
 	public List<FanReading> Fans = new();
 }
 
@@ -112,6 +118,7 @@ public sealed class UpsReading
 	public static readonly UpsReading Silent = new();
 
 	public bool Answered;
+	internal string[] MissingFields = Array.Empty<string>();
 	public double? Charge;         // % of battery capacity
 	public double? RunTimeMin;     // minutes left on battery
 	public double? Load;           // % of the rated load of the UPS
@@ -132,7 +139,7 @@ public sealed class UpsReading
 	/// sent "ИБП перешёл на батарею" with an Error event into the log a server's monitoring reads,
 	/// and "Питание от сети восстановлено" one poll later, for a mains that had never gone.
 	/// </remarks>
-	public bool? OnBattery => Status switch { 3 => true, >= 2 and <= 17 => false, _ => null };
+	public bool? OnBattery => Status switch { 3 => true, 2 or 4 or 6 or 9 or 10 or 12 or 13 or 14 or 15 or 16 or 17 => false, _ => null };
 
 	/// <summary>The load is going through a bypass instead of the inverter: the UPS will not carry
 	/// it through the next outage.</summary>
@@ -184,8 +191,8 @@ public sealed class Readings
 	public List<GpuReading> Gpus = new();
 
 	// One entry per physical adapter that is up: throughput in MB/s and its link speed.
-	public List<(string Name, double InMb, double OutMb, double LinkMb)> Nets = new();
-	public List<(string Name, double ReadMb, double WriteMb)> Volumes = new();
+	public List<(string Name, double? InMb, double? OutMb, double LinkMb)> Nets = new();
+	public List<(string Name, double? ReadMb, double? WriteMb)> Volumes = new();
 	public List<(string Name, double Mb)> TopIo = new();
 	public List<(string Name, double FreeGb, double TotalGb)> Space = new();
 
@@ -208,6 +215,7 @@ public sealed class Readings
 	/// five-minute window two or three times over.</summary>
 	public long GpusAt;
 
+	public bool IoCollectFailed;
 	public long IoAt;
 
 	public long SlowAt;
@@ -328,6 +336,10 @@ public static class SpaceSensor
 	[return: MarshalAs(UnmanagedType.Bool)]
 	private static extern bool GetDiskFreeSpaceExW(string directory, out ulong freeForCaller, out ulong total, out ulong free);
 
+	internal static List<(string Name, double FreeGb, double TotalGb)> ReadLocal() =>
+		Read(DriveInfo.GetDrives().Where(d => d.DriveType is DriveType.Fixed or DriveType.Removable or DriveType.Ram)
+			 .Select(d => d.Name.TrimEnd('\\')));
+
 	public static List<(string Name, double FreeGb, double TotalGb)> Read(IEnumerable<string> volumes)
 	{
 		const double gb = 1024.0 * 1024 * 1024;
@@ -400,12 +412,14 @@ public sealed class GpuSensor : IDisposable
 		public string Name;
 		public string Key;
 		public bool FanRpmSupported = true;
+		public uint UnsupportedFanRpm;
 		public uint Fans = 1;
 	}
 
 	private readonly List<Card> _cards = new();
 	private bool _ready;
 	private int _lostStreak;
+	private readonly HashSet<string> _knownCards = new(StringComparer.Ordinal);
 
 	/// <summary>
 	/// When the next attempt to bring NVML up is allowed. A separate piece of state from the error
@@ -606,9 +620,16 @@ public sealed class GpuSensor : IDisposable
 
 			// Even one lost handle needs enumeration again. A healthy neighbour does not
 			// repair it. The shared cooldown still limits restarts to once a minute.
+			var identified = 0;
+			foreach (var card in cards)
+			{
+				if (card.Key is not { Length: 8 } key) continue;
+				_knownCards.Add(key);
+				identified++;
+			}
 			if (lost > 0 || cards.Count == 0) _lostStreak++;
 			else { _lostStreak = 0; LastError = null; }
-			if (_lostStreak >= 3 && _now() >= _retryAt) Restart();
+			if ((_lostStreak >= 3 || identified < _knownCards.Count) && _now() >= _retryAt) Restart();
 		}
 		catch (Exception ex)
 		{
@@ -672,10 +693,11 @@ public sealed class GpuSensor : IDisposable
 		// worth an icon, and reading only the first one hid it completely. The slowest wins, for
 		// the same reason.
 		var drivenFanStopped = false;
+		var channels = new (double? Rpm, double? Duty)[card.Fans];
 		for (var fan = 0u; fan < card.Fans; fan++)
 		{
 			double? rpm = null, requested = null;
-			if (card.FanRpmSupported)
+			if (card.FanRpmSupported && (card.UnsupportedFanRpm & (1u << (int)fan)) == 0)
 			{
 				try
 				{
@@ -686,13 +708,15 @@ public sealed class GpuSensor : IDisposable
 					};
 					var rc = NvmlGetFanRpm(card.Handle, ref info);
 					if (rc == 0) rpm = info.Speed;
-					else if (rc is NvmlNotSupported or NvmlFunctionNotFound) card.FanRpmSupported = false;
+					else if (rc == NvmlFunctionNotFound) card.FanRpmSupported = false;
+					else if (rc == NvmlNotSupported) card.UnsupportedFanRpm |= 1u << (int)fan;
 				}
 				catch (EntryPointNotFoundException) { card.FanRpmSupported = false; }
 			}
 			if (NvmlGetFanDuty(card.Handle, fan, out var duty) == 0) requested = duty;
 			if (rpm.HasValue) fanRpm = fanRpm.HasValue ? Math.Min(fanRpm.Value, rpm.Value) : rpm;
 			if (requested.HasValue) fanDuty = fanDuty.HasValue ? Math.Max(fanDuty.Value, requested.Value) : requested;
+			channels[fan] = (rpm, requested);
 			drivenFanStopped |= DrivenStop(rpm, requested);
 		}
 
@@ -703,6 +727,7 @@ public sealed class GpuSensor : IDisposable
 			MemCode = memLoad.HasValue ? 0 : memRc == 0 ? NvmlUnknown : memRc,
 			TempCode = tempRc,
 			DrivenFanStopped = drivenFanStopped,
+			FanChannels = channels,
 		};
 	}
 
@@ -913,7 +938,7 @@ public sealed class LhmSensor : IDisposable
 			if (_closed) return reading;
 			try
 			{
-				reading.CpuTemp = ReadCpuTempLocked();
+				reading.CpuTemp = ReadCpuTempLocked(out reading.CpuPackage);
 				reading.Fans = ReadFansLocked();
 			}
 			catch (Exception ex)
@@ -930,7 +955,7 @@ public sealed class LhmSensor : IDisposable
 		lock (_gate)
 		{
 			if (_closed) return null;
-			try { return ReadCpuTempLocked(); }
+			try { return ReadCpuTempLocked(out _); }
 			catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; return null; }
 		}
 	}
@@ -953,22 +978,33 @@ public sealed class LhmSensor : IDisposable
 	/// answering" — and AMD is half the machines a public mirror is read on. The last resort is
 	/// simply the hottest temperature the CPU reports, which is what the icon means anyway.
 	/// </summary>
-	private double? ReadCpuTempLocked()
+	private double? ReadCpuTempLocked(out string socket)
 	{
+		double? hottest = null;
+		socket = null;
+		var number = 0;
 		foreach (var hw in _computer.Hardware.Where(h => h.HardwareType == HardwareType.Cpu))
 		{
-			hw.Update();
-			var temps = hw.Sensors.Where(s => s.SensorType == SensorType.Temperature && s.Value.HasValue).ToList();
-			if (temps.Count == 0) continue;
+			number++;
+			try
+			{
+				hw.Update();
+				var temps = hw.Sensors.Where(s => s.SensorType == SensorType.Temperature && s.Value.HasValue).ToList();
+				if (temps.Count == 0) continue;
 
-			var package = temps.FirstOrDefault(s => s.Name == "CPU Package")
-					   ?? temps.FirstOrDefault(s => s.Name == "Core Max")
-					   ?? temps.FirstOrDefault(s => s.Name.Contains("Tctl", StringComparison.OrdinalIgnoreCase))
-					   ?? temps.FirstOrDefault(s => s.Name.Contains("Tdie", StringComparison.OrdinalIgnoreCase));
-			if (package?.Value != null) return Math.Round(package.Value.Value, 0);
-			return Math.Round(temps.Max(s => s.Value.Value), 0);
+				var package = temps.FirstOrDefault(s => s.Name == "CPU Package")
+						   ?? temps.FirstOrDefault(s => s.Name == "Core Max")
+						   ?? temps.FirstOrDefault(s => s.Name.Contains("Tctl", StringComparison.OrdinalIgnoreCase))
+						   ?? temps.FirstOrDefault(s => s.Name.Contains("Tdie", StringComparison.OrdinalIgnoreCase));
+				var temperature = package?.Value ?? temps.Max(s => s.Value.Value);
+				if (!float.IsFinite(temperature) || hottest >= temperature) continue;
+				hottest = temperature;
+				socket = number.ToString(System.Globalization.CultureInfo.InvariantCulture);
+			}
+			catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; }
 		}
-		return null;
+		if (number <= 1) socket = null;
+		return hottest;
 	}
 
 	/// <summary>
@@ -1037,7 +1073,7 @@ public sealed class LhmSensor : IDisposable
 					if (t?.Value is null) continue;
 					var wear = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Level && s.Name == "Percentage Used")?.Value;
 					var spare = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Level && s.Name == "Available Spare")?.Value;
-					fresh.Add(new DiskReading(hw.Name, Math.Round(t.Value.Value, 0), wear, spare));
+					fresh.Add(new DiskReading(hw.Name, t.Value.Value, wear, spare));
 				}
 			}
 			catch (Exception ex)

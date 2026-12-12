@@ -14,6 +14,7 @@ internal sealed class TrayState
 	internal readonly TrayApp App = (TrayApp)RuntimeHelpers.GetUninitializedObject(typeof(TrayApp));
 	internal readonly Readings Readings = new();
 	internal readonly Config Config;
+	internal long Now = 1_000_000;
 	internal readonly List<(string Text, bool Critical)> Events = new();
 
 	internal TrayState(Config config = null)
@@ -23,11 +24,12 @@ internal sealed class TrayState
 		Set(App, "_r", Readings);
 		Set(App, "_dry", true);
 		Set(App, "_intervalMs", 2000);
-		foreach (var name in new[] { "_slots", "_order", "_journal", "_neverExpected" })
+		foreach (var name in new[] { "_slots", "_order", "_journal", "_neverExpected", "_logQueue", "_pendingBalloons" })
 		{
 			var field = typeof(TrayApp).GetField(name, Instance);
 			field.SetValue(App, Activator.CreateInstance(field.FieldType));
 		}
+		App.ReadClock = () => Now;
 		App.NotificationSink = (text, critical) => Events.Add((text, critical));
 	}
 
@@ -123,7 +125,7 @@ public sealed class RegressionTests
 		TrayState.Set(state.App, "_raidPool", new GuidPool("test", "disk.raid", new[] { Guid.NewGuid() }));
 		state.Config.For("disk.raid.A").Required = true;
 		state.Readings.RaidDisks = new() { new RaidDisk("Disk A", null, "A", health) { Asleep = asleep } };
-		state.Readings.RaidAt = Environment.TickCount64;
+		state.Readings.RaidAt = state.Now;
 		TrayState.Set(state.App, "_raidVersion", 1);
 		for (long tick = 1; tick <= 2; tick++)
 		{
@@ -148,12 +150,12 @@ public sealed class RegressionTests
 		var state = new TrayState();
 		TrayState.Set(state.App, "_freePool", new GuidPool("test", "free", new[] { Guid.NewGuid() }));
 		state.Readings.Space = new() { ("C:", freeGb, 10000) };
-		state.Readings.SpaceAt = Environment.TickCount64;
+		state.Readings.SpaceAt = state.Now;
 		TrayState.Set(state.App, "_tick", 1L);
 		state.Call("ShowFreeSpace");
 		var slot = state.Find("free.C:");
 		Assert.Equal(text, TrayState.Get(slot, "LastText"));
-		Assert.Equal(inTb, ((string)TrayState.Get(slot, "DefaultLabel")).Contains("(ТБ)"));
+		Assert.Equal(inTb ? "ТБ" : null, TrayState.Get(slot, "DisplayUnit"));
 	}
 
 	[Theory]
@@ -248,7 +250,7 @@ public sealed class RegressionTests
 			TrayState.Set(state.App, "_tick", (long)tick);
 			TrayState.Set(state.App, "_upsVersion", tick);
 			state.Readings.Ups = reading;
-			state.Readings.UpsAt = Environment.TickCount64;
+			state.Readings.UpsAt = state.Now;
 			state.Call("ShowUps");
 		}
 		Read(1, new UpsReading { Answered = true, Charge = 100, Status = 6, NeedsNewBattery = true });
@@ -336,7 +338,7 @@ public sealed class RegressionTests
 		void Publish(TrayState current, params DiskReading[] disks)
 		{
 			current.Readings.Disks = disks.ToList();
-			current.Readings.DisksAt = Environment.TickCount64;
+			current.Readings.DisksAt = state.Now;
 			TrayState.Set(current.App, "_disksVersion", (int)TrayState.Get(current.App, "_disksVersion") + 1);
 			current.Call("ShowDisks");
 		}
@@ -468,4 +470,292 @@ public sealed class RegressionTests
 	[Fact]
 	public void CallbackCoordinatesPreserveNegativeMonitorPositions() =>
 		Assert.Equal(new Point(-1200, -80), TrayValueIcon.CallbackPoint(new IntPtr(unchecked((int)0xffb0fb50))));
+
+	[Fact]
+	public void UnavailableNumberClearsTheCurrentReadingAndKeepsTheProofOfState()
+	{
+		var state = new TrayState();
+		var slot = state.Slot("ups", "UpsMetric");
+		TrayState.Set(state.App, "_tick", 1L);
+		state.Call("Record", slot, 80d, 20d, "%", state.Now);
+		state.Now += 30_000;
+		TrayState.Set(state.App, "_tick", 2L);
+		state.Call("Record", slot, null, 100d, "%", state.Now);
+		Assert.Null(TrayState.Get(slot, "LastValue"));
+		Assert.Equal(100d, TrayState.Get(slot, "Severity"));
+		Assert.Equal(state.Now, TrayState.Get(slot, "StatsStamp"));
+		Assert.Contains("ИБП 1: — %", state.App.PublicDiagnostics());
+	}
+
+	[Fact]
+	public void APreSleepSnapshotStaysStaleEvenIfItsReaderHasALongPollPeriod()
+	{
+		var state = new TrayState();
+		TrayState.Set(state.App, "_lastTickAt", state.Now);
+		var old = state.Now;
+		state.Now += 120_000;
+		state.Call("NoticeSleep");
+		Assert.Equal(true, TrayState.Get(state.App, "_catchUp"));
+		Assert.Equal(false, state.Call("Fresh", old, 600_000));
+		Assert.Equal(true, state.Call("Fresh", state.Now, 600_000));
+	}
+
+	[Fact]
+	public void CloseAndLowThresholdsReleaseAtTheirOwnBoundary()
+	{
+		Assert.Equal(Alarm.Critical, Alarm.LevelOf(Alarm.Critical, 83, 84, 85, true));
+		Assert.Equal(Alarm.Warning, Alarm.LevelOf(Alarm.Critical, 82, 84, 85, true));
+		Assert.Equal(Alarm.Normal, Alarm.LevelOf(Alarm.Warning, 0, 1, 85, true));
+	}
+
+	[Fact]
+	public void UpsSleepAndRestartAreNotProofThatMainsReturned()
+	{
+		foreach (var status in new[] { 5, 7, 8, 11 })
+			Assert.Null(new UpsReading { Status = status }.OnBattery);
+		Assert.True(new UpsReading { Status = 3 }.OnBattery);
+		Assert.False(new UpsReading { Status = 2 }.OnBattery);
+	}
+
+	[Fact]
+	public void OverflowDoesNotCountADeviceMissingFromTheNextSnapshot()
+	{
+		var id = Guid.NewGuid();
+		var pool = new GuidPool("test", "disk", new[] { id });
+		Assert.Equal(id, pool.For("retained"));
+		Assert.Null(pool.For("refused"));
+		Assert.Equal(1, pool.Refused);
+		pool.BeginSample();
+		Assert.Equal(0, pool.Refused);
+	}
+
+	[Fact]
+	public void RestartRetainsPresentOwnersBeforeConsideringTheNewArrival()
+	{
+		var store = new Config();
+		var ids = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid()).ToArray();
+		var first = new GuidPool("test", "disk", ids, store);
+		var old = new[] { "A", "B", "C", "D" };
+		for (var i = 0; i < old.Length; i++) Assert.Equal(ids[i], first.For(old[i]));
+		var again = new GuidPool("test", "disk", ids, store);
+		foreach (var key in new[] { "C", "B", "A" }) again.Remember(key);
+		Assert.Equal(ids[3], again.For("0"));
+		for (var i = 0; i < 3; i++) Assert.Equal(ids[i], again.For(old[i]));
+	}
+
+	[Fact]
+	public void PartialRaidRepliesKeepKnownHealthAcrossPorts()
+	{
+		var one = new RaidDisk("Disk", 42, "S", "");
+		var two = new RaidDisk("Disk", null, "S", "FAILING_NOW");
+		foreach (var order in new[] { new[] { one, two }, new[] { two, one } })
+		{
+			var reply = Assert.Single(HddSensor.Distinct(order.Select(d => (d.Serial, d)).ToList()));
+			Assert.Equal(42, reply.Temp);
+			Assert.Equal("FAILING_NOW", reply.Health);
+		}
+		Assert.NotEqual(new RaidDisk("Disk", 42, "", "") { Port = "csmi/p0" }.SourceKey,
+						new RaidDisk("Disk", 42, "0", "").SourceKey);
+	}
+
+	[Fact]
+	public void DirectDiskNamesWithSharedPrefixDoNotTransferWear()
+	{
+		var first = new DiskReading("SSD X", 50, null, null);
+		var second = new DiskReading("SSD X PRO", 72, 98, null);
+		Assert.Equal(new[] { first, second }, Program.Merge(new() { first }, new() { second }));
+	}
+
+
+	[Fact]
+	public void CsvWriterDrainsAFullQueueAndKeepsEachBatchDestination()
+	{
+		var folder = Directory.CreateTempSubdirectory("TrayMon-Csv-");
+		try
+		{
+			var state = new TrayState();
+			var first = Path.Combine(folder.FullName, "first.csv");
+			var second = Path.Combine(folder.FullName, "second.csv");
+			var batchType = typeof(TrayApp).GetNestedType("LogBatch", BindingFlags.NonPublic);
+			object Batch(string destination, string row) => Activator.CreateInstance(batchType, destination, 1024L, row);
+			var queue = TrayState.Get(state.App, "_logQueue");
+			var enqueue = queue.GetType().GetMethod("Enqueue");
+			for (var i = 0; i < 4; i++) enqueue.Invoke(queue, new[] { Batch(i % 2 == 0 ? first : second, $"row-{i}\n") });
+			state.Call("EnqueueLog", Batch(first, "discarded\n"));
+			Assert.Equal(1, TrayState.Get(state.App, "_logDropped"));
+			Assert.Equal(0, TrayState.Get(state.App, "_logWriting"));
+			Assert.Contains("row-0", File.ReadAllText(first));
+			Assert.DoesNotContain("row-1", File.ReadAllText(first));
+			Assert.Contains("row-3", File.ReadAllText(second));
+			Assert.DoesNotContain("discarded", File.ReadAllText(first));
+		}
+		finally { folder.Delete(recursive: true); }
+	}
+
+	[Fact]
+	public void FailedCsvRotationAndHeaderRepairLeaveOriginalsIntact()
+	{
+		var folder = Directory.CreateTempSubdirectory("TrayMon-Csv-");
+		try
+		{
+			var state = new TrayState();
+			var file = Path.Combine(folder.FullName, "trail.csv");
+			var backup = file + ".old";
+			const string header = "time;id;value;unit;severity;status;measured_at";
+			var batchType = typeof(TrayApp).GetNestedType("LogBatch", BindingFlags.NonPublic);
+			void Append() => state.Call("EnqueueLog", Activator.CreateInstance(batchType, file, 100L, "next-row\n"));
+			File.WriteAllText(file, "legacy\n");
+			Directory.CreateDirectory(backup);
+			Append();
+			Append();
+			Assert.Equal("legacy\n", File.ReadAllText(file));
+			Assert.Equal(2, TrayState.Get(state.App, "_logFailed"));
+			Directory.Delete(backup);
+			Append();
+			Assert.StartsWith(header, File.ReadAllText(file));
+			Assert.Equal("legacy\n", File.ReadAllText(backup));
+
+			var full = header + "\n" + new string('x', 55);
+			File.WriteAllText(file, full);
+			Directory.CreateDirectory(file + ".1");
+			Append();
+			Assert.Equal(full, File.ReadAllText(file));
+			Directory.Delete(file + ".1");
+			Append();
+			Assert.Equal(full, File.ReadAllText(file + ".1"));
+			Assert.Equal(header + "\nnext-row\n", File.ReadAllText(file));
+		}
+		finally { folder.Delete(recursive: true); }
+	}
+
+	[Fact]
+	public void WindowsTaskMetadataMustProveOwnershipBeforeRemoval()
+	{
+		var target = @"C:\Examples\TrayMon.exe";
+		var task = new FakeTask();
+		task.Definition.Actions.Add(new FakeAction { Path = target });
+		task.Definition.Triggers.Add(new FakeTrigger());
+		Autostart.TaskState State() => Autostart.InspectTask(task, target, user => user == "fixture", out _, out _);
+		Assert.Equal(Autostart.TaskState.Ours, State());
+		task.Definition.Actions[1].Arguments = "--once";
+		Assert.Equal(Autostart.TaskState.Broken, State());
+		Assert.False(Autostart.CanDelete(State()));
+		task.Definition.Actions[1].Arguments = "";
+		task.Definition.Actions.Add(new FakeAction { Path = target });
+		Assert.False(Autostart.CanDelete(State()));
+		task.Definition.Actions.RemoveAt(2);
+		task.Definition.Triggers[1].UserId = "other";
+		Assert.False(Autostart.CanDelete(State()));
+		Assert.False(Autostart.CanDelete(Autostart.InspectTask(new object(), target, _ => true, out _, out _)));
+	}
+
+	public sealed class FakeTask
+	{
+		public bool Enabled => true;
+		public FakeDefinition Definition { get; } = new();
+	}
+	public sealed class FakeDefinition
+	{
+		public FakeCollection<FakeAction> Actions { get; } = new();
+		public FakeCollection<FakeTrigger> Triggers { get; } = new();
+		public FakePrincipal Principal { get; } = new();
+	}
+	public sealed class FakeCollection<T>
+	{
+		private readonly List<T> _items = new();
+		public int Count => _items.Count;
+		public T this[int index] => _items[index - 1];
+		public void Add(T item) => _items.Add(item);
+		public void RemoveAt(int index) => _items.RemoveAt(index - 1);
+	}
+	public sealed class FakeAction
+	{
+		public int Type => 0;
+		public string Path { get; init; }
+		public string Arguments { get; set; }
+	}
+	public sealed class FakeTrigger
+	{
+		public int Type => 9;
+		public bool Enabled => true;
+		public string UserId { get; set; } = "fixture";
+	}
+	public sealed class FakePrincipal
+	{
+		public string UserId => "fixture";
+		public int LogonType => 3;
+		public int RunLevel => 1;
+	}
+
+
+	[Fact]
+	public void BypassAndCriticalChargeShareOneEventAcrossSnapshotAndCsv()
+	{
+		var config = new Config();
+		config.For("ups").Enabled = false;
+		config.For("worst").Enabled = false;
+		var state = new TrayState(config);
+		var sensor = new UpsSensor(new UpsSettings(), _ => throw new InvalidOperationException());
+		TrayState.Set(sensor, "<Present>k__BackingField", true);
+		TrayState.Set(state.App, "_ups", sensor);
+		TrayState.Set(state.App, "_dry", false);
+		TrayState.Set(state.App, "_tick", 1L);
+		state.Readings.UpsAt = state.Now;
+		state.Readings.Ups = new UpsReading { Answered = true, Charge = 20, Status = 6 };
+		state.Call("ShowUps");
+		state.Call("ShowWorst");
+		var notification = Assert.Single(state.Events);
+		Assert.True(notification.Critical);
+		Assert.Contains("байпас", notification.Text);
+		Assert.Contains("ИБП 1", state.App.PublicDiagnostics());
+		Assert.Contains(";ups;20;%;80.0;ok;", state.App.CsvRows(DateTimeOffset.UnixEpoch));
+		Assert.Contains(";worst;", state.App.CsvRows(DateTimeOffset.UnixEpoch));
+
+		TrayState.Set(state.App, "_tick", 2L);
+		TrayState.Set(state.App, "_upsVersion", 2);
+		state.Now += 30_000;
+		state.Readings.UpsAt = state.Now;
+		state.Readings.Ups = new UpsReading { Answered = true, Status = 3 };
+		state.Call("ShowUps");
+		state.Call("ShowWorst");
+		Assert.Equal(2, state.Events.Count);
+		Assert.Contains(";ups;;%;100.0;ok;", state.App.CsvRows(DateTimeOffset.UnixEpoch));
+	}
+
+	[Fact]
+	public void CardRediscoveryContinuesWhileAnotherCardStillAnswers()
+	{
+		var clock = 0L;
+		var restarts = 0;
+		var lost = false;
+		var cardA = new GpuReading(0, "A", 10, 40, null, null, 10, 1, 10) { Key = "abcdef01" };
+		var cardB = cardA with { Index = 1, Name = "B", Key = "abcdef02" };
+		var sensor = new GpuSensor(() => restarts == 1 ? new() { cardB } :
+			new() { lost && restarts == 0 ? cardA with { LoadCode = 1, MemCode = 1, TempCode = 1 } : cardA, cardB },
+			() => restarts++, () => clock);
+		var snapshot = new Readings();
+		sensor.Read(snapshot);
+		lost = true;
+		for (var i = 0; i < 3; i++) sensor.Read(snapshot);
+		Assert.Equal(1, restarts);
+		clock += 600_000;
+		sensor.Read(snapshot);
+		Assert.Equal(2, restarts);
+		sensor.Read(snapshot);
+		Assert.Equal(2, snapshot.Gpus.Count);
+	}
+
+
+	[Fact]
+	public void TrayCleanupRequiresBothTheExecutableAndAnOwnedIconGuid()
+	{
+		const string executable = @"C:\Examples\TrayMon.exe";
+		var owned = (Guid)typeof(TrayApp).GetField("CpuGuid", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+		Assert.True(Autostart.MatchesTrayRegistration(executable, owned.ToByteArray(), executable));
+		Assert.True(Autostart.MatchesTrayRegistration(executable, owned.ToString("B"), executable));
+		Assert.False(Autostart.MatchesTrayRegistration(executable, Guid.Empty.ToString(), executable));
+		Assert.False(Autostart.MatchesTrayRegistration(executable, null, executable));
+		Assert.False(Autostart.MatchesTrayRegistration(@"C:\Other\TrayMon.exe", owned.ToString(), executable));
+	}
+
 }

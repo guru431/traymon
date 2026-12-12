@@ -1,0 +1,320 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TrayMon.json",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "Локальные настройки TrayMon.",
+  "properties": {
+    "$schema": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "TickMs": {
+      "type": "integer",
+      "minimum": 2000,
+      "maximum": 60000,
+      "description": "Базовый период тика, мс."
+    },
+    "Theme": {
+      "enum": [
+        null,
+        "light",
+        "dark"
+      ]
+    },
+    "Icons": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/icon"
+      },
+      "patternProperties": {
+        "^(ups|battery)$": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/icon"
+            },
+            {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "Warn": {
+                  "maximum": 100
+                },
+                "Crit": {
+                  "maximum": 100
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Slots": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Сохранённые назначения GUID. Заполняется TrayMon.",
+      "additionalProperties": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "Ups": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Настройки SNMP для ИБП.",
+      "properties": {
+        "Host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "Port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Порт SNMP."
+        },
+        "Community": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "TimeoutMs": {
+          "type": "integer",
+          "minimum": 200,
+          "maximum": 30000,
+          "description": "Таймаут SNMP, мс."
+        }
+      }
+    },
+    "Net": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Отбор сетевых адаптеров.",
+      "properties": {
+        "NotPhysical": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "Include": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "Bandwidth": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "description": "Скорость канала по подстроке имени адаптера, Мбит/с."
+        }
+      }
+    },
+    "Tools": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Путь к smartctl и аргументы сканирования.",
+      "properties": {
+        "Smartctl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "SmartctlScan": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "Log": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "CSV-журнал.",
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
+        },
+        "Path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "EverySeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 2147483647,
+          "description": "Интервал записи, с."
+        },
+        "MaxMb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096,
+          "description": "Лимит файла, МиБ."
+        }
+      }
+    },
+    "Sensors": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Использование драйвера LibreHardwareMonitor.",
+      "properties": {
+        "UseSensorDriver": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "icon": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Настройки одного значка.",
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
+        },
+        "Color": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "Label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "Ink": {
+          "enum": [
+            null,
+            "light",
+            "dark"
+          ]
+        },
+        "Warn": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "Жёлтый порог в единицах метрики. Для заряда используется шкала 100 − заряд."
+        },
+        "Crit": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "Красный порог выше жёлтого. Для CPU, GPU и свободного места см. единицы в README."
+        },
+        "Alerts": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "NotifyOnCritical": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "Required": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "Stall": {
+          "enum": [
+            null,
+            "alarm",
+            "zero-ok",
+            "off"
+          ],
+          "description": "Политика остановки вентилятора."
+        },
+        "WarnGb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "Жёлтый порог остатка места, ГБ."
+        },
+        "CritGb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "Красный порог остатка места, ГБ."
+        }
+      }
+    }
+  }
+}

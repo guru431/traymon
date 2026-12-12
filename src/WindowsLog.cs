@@ -49,9 +49,12 @@ internal static class WindowsLog
 											string[] strings, IntPtr rawData);
 
 	private static bool _registered;
+	private static readonly object SourceGate = new();
+	private static string _registrationError;
+	private static string _writeError;
 
 	/// <summary>Why the last write did not happen; shown in the diagnostics window.</summary>
-	public static string LastError { get; private set; }
+	public static string LastError => string.Join(" · ", new[] { _registrationError, _writeError }.OfType<string>()) is { Length: > 0 } errors ? errors : null;
 
 	public static void Write(string message, bool critical) =>
 		Write(message, critical ? EventTypeError : EventTypeWarning);
@@ -68,21 +71,21 @@ internal static class WindowsLog
 			handle = RegisterEventSourceW(null, Source);
 			if (handle == IntPtr.Zero)
 			{
-				LastError = "журнал Windows: источник не открылся (код " +
+				_writeError = "журнал Windows: источник не открылся (код " +
 							Marshal.GetLastWin32Error().ToString(System.Globalization.CultureInfo.InvariantCulture) + ")";
 				return;
 			}
 			if (!ReportEventW(handle, type, 0, GenericEventId,
 							  IntPtr.Zero, 1, 0, new[] { message }, IntPtr.Zero))
-				LastError = "журнал Windows: запись не принята (код " +
+				_writeError = "журнал Windows: запись не принята (код " +
 							Marshal.GetLastWin32Error().ToString(System.Globalization.CultureInfo.InvariantCulture) + ")";
 			else
-				LastError = null;
+				_writeError = null;
 		}
 		catch (Exception ex)
 		{
 			// A monitor that cannot write a log line is still a monitor.
-			LastError = "журнал Windows: " + ex.Message;
+			_writeError = "журнал Windows: " + ex.Message;
 		}
 		finally
 		{
@@ -91,28 +94,37 @@ internal static class WindowsLog
 	}
 
 	/// <summary>
-	/// Creates the source key if it is not there. Attempted once per run and never fatal: without
-	/// it the events are still recorded, they simply render with a note that the description could
-	/// not be found.
+	/// Creates or repairs the source key. Registration failures stay visible and are retried
+	/// separately from event delivery.
 	/// </summary>
-	private static void Register()
+private static void Register()
 	{
-		if (_registered) return;
-		_registered = true;
-		try
+		lock (SourceGate)
 		{
-			const string path = @"SYSTEM\CurrentControlSet\Services\EventLog\Application\" + Source;
-			using (var existing = Registry.LocalMachine.OpenSubKey(path)) if (existing is not null) return;
-			using var key = Registry.LocalMachine.CreateSubKey(path);
-			if (key is null) return;
-			key.SetValue("EventMessageFile",
-				Path.Combine(Environment.SystemDirectory, "EventCreate.exe"), RegistryValueKind.ExpandString);
-			key.SetValue("TypesSupported", 7, RegistryValueKind.DWord);   // error, warning, information
-		}
-		catch (Exception ex)
-		{
-			// Not elevated, or policy forbids it. The events still go in.
-			LastError = "журнал Windows: источник не зарегистрирован — " + ex.Message;
+			if (_registered) return;
+			try
+			{
+				const string path = @"SYSTEM\CurrentControlSet\Services\EventLog\Application\" + Source;
+				using (var existing = Registry.LocalMachine.OpenSubKey(path))
+				{
+					if (existing?.GetValue("EventMessageFile") is string { Length: > 0 } &&
+						existing.GetValue("TypesSupported") is int supported && (supported & 7) == 7)
+					{
+						_registered = true;
+						_registrationError = null;
+						return;
+					}
+				}
+				using var key = Registry.LocalMachine.CreateSubKey(path) ?? throw new IOException("раздел источника недоступен");
+				key.SetValue("EventMessageFile", Path.Combine(Environment.SystemDirectory, "EventCreate.exe"), RegistryValueKind.ExpandString);
+				key.SetValue("TypesSupported", 7, RegistryValueKind.DWord);
+				_registered = true;
+				_registrationError = null;
+			}
+			catch (Exception ex)
+			{
+				_registrationError = "журнал Windows: источник не зарегистрирован — " + ex.Message;
+			}
 		}
 	}
 }

@@ -68,7 +68,8 @@ Each icon has its own tooltip with the detail: gigabytes, percent and commit cha
 read and write separately plus the three heaviest I/O processes for a volume, exact rpm and duty
 for a fan, in and out separately for the network in both megabits and megabytes plus the
 percentage of the link. The minimum, mean and maximum of the last five minutes are shown where
-they mean something (loads, temperatures, fan speeds, network, free space); volume throughput (its
+at least two samples fall in the window (loads, temperatures, fan speeds, network). For free space,
+which is polled every five minutes, the line only appears if two samples fall in the window. Volume throughput (its
 tooltip needs the room for three processes), uptime, the UPS and the summary icon have no such line.
 
 The network gets one icon per physical adapter, captioned with its description. PDH writes that
@@ -152,7 +153,8 @@ stops asking for a new battery: yellow states, but the ones that decide whether 
 survived, on an icon hidden by default. AVR is not reported — on a poor mains it switches dozens of
 times a day. A state already present at startup is reported too: a RAID disk already failing, a
 volume already full, a UPS already on battery. The last 50 colour changes are listed in the
-diagnostics window.
+diagnostics window. Event 1000 keeps stable message markers for filters: `[start]`, `[stop]`,
+`[critical]`, `[source-lost]`, `[source-returned]` and `[ups-state]`.
 
 **A source can be marked as expected** ("Источник обязателен"): losing and regaining its data is
 then an event of its own — a balloon and a log entry **whatever the notification checkbox says**,
@@ -164,7 +166,8 @@ every technology it does not have.
 
 **Nobody sees balloons while the session is locked or disconnected.** On coming back, if anything
 went into the red or an expected source went quiet meanwhile, the program says once how many, and
-how many are red now; the events themselves are already in the Windows log.
+how many are red now. The count covers the whole absence. Expected-source losses and returns
+and events with notifications enabled are written to the Windows Application log.
 
 **Alarms are not encoded in colour alone.** A yellow plate grows a triangular notch in its
 top-right corner, a red one gets two, top and bottom. Colour cannot be told apart under
@@ -314,12 +317,15 @@ somebody had deliberately silenced.
   and `--once`. The corrected scan is persisted on the next settings save.
 - `Sensors.UseSensorDriver` — `false` keeps LibreHardwareMonitor, and the WinRing0 driver it
   loads, unopened. CPU temperature, motherboard fans and NVMe wear then have no source and say so.
-- `Log` — `time;id;value;unit;severity;status;measured_at`, one row per icon. The raw number in a
-  fixed unit, not the text from the plate (which changes unit by itself: GB→TB, hours→days), ids
-  quoted, timestamps with a UTC offset. `status` is `ok`; `dead` — the source went away, value and
+- `Log` — `time;id;value;unit;severity;status;measured_at`, one row per source with a confirmed
+  reading or state, including the summary. Values use fixed units. GPU duty uses `duty.fan.gpu.*`,
+  and RPM uses `fan.gpu.*`. IDs are quoted and timestamps have a UTC offset. `ok` means a fresh
+  state was accepted on this tick, including a cached snapshot. Use `measured_at` to identify new
+  measurements. `dead` means the source went away, and value and
   severity empty, `measured_at` its last measurement (such rows used to simply stop); or `stale` —
   the previous value, while a background poll has not answered yet after the machine slept.
-  **Floor** of 30 s, not a ceiling; the file rolls over to `.1` at `MaxMb`; the write happens on a
+  **Floor** of 30 s, not a ceiling; the file rolls over to `.1` before exceeding `MaxMb`. Failed and refused batches are counted in
+  Diagnostics. Writes run on a
   background thread, because on a network share it used to block the whole poll. The rule
   `smartctl.exe` follows applies here too: **with the program folder protected and the log sent to a
   folder an ordinary user can write to**, it is not written — an elevated process appends to and
@@ -327,6 +333,9 @@ somebody had deliberately silenced.
 - `Slots` — which tray identity each source holds. Written by the program: without it, a restart
   with one device absent handed its GUID, its tray position and its visibility to the next device.
 - `Ups.Community` — `public` is rarely the right answer; set your own.
+
+For editor hints, add `"$schema": "./TrayMon.schema.json"` to the JSON object. The schema
+ships next to the executable.
 
 **An edit to the file is picked up automatically** on the first poll after the file stops
 changing (a few seconds at the built-in interval, longer at a raised one); "Перечитать настройки"
@@ -337,7 +346,9 @@ fresh copy, not the icon's whole entry. Auto-reload never moves an unreadable fi
 only made at startup, and an existing `.bad` is kept. **A file that failed to load at startup and
 stayed in place** (a `.bad` already existed) is never overwritten with the defaults, by the scheduled
 save or by the menu: it has to read first — and then its settings and its whole `Slots` history come
-back, with whatever was handed out on the defaults meanwhile only added to it.
+back, with whatever was handed out on the defaults meanwhile only added to it. Concurrent edits
+are checked by content. Versions that cannot be merged automatically remain in
+`TrayMon.json.*.conflict` or `*.rollback`.
 
 You cannot hide every icon, from the menu or through the file: the menu lives on them, and
 without the last one there would be no way even to quit.

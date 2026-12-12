@@ -74,6 +74,7 @@
        formatters, the settings round-trip — is checked by tests/TrayMon.Tests. -->
   <ItemGroup>
     <InternalsVisibleTo Include="TrayMon.Tests" />
+    <None Update="TrayMon.schema.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- The dependencies drag in native builds for Linux, macOS and Android: a Mono POSIX helper

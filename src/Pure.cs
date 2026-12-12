@@ -59,7 +59,11 @@ internal sealed class GuidPool
 	/// only place that said so was a line in the README.</summary>
 	public int Refused => _refused.Count;
 
-	public Guid? For(string key)
+	public void BeginSample() => _refused.Clear();
+
+	public void ClearBindings() => _taken.Clear();
+
+	public Guid? Remember(string key)
 	{
 		if (_taken.TryGetValue(key, out var known)) return known;
 
@@ -74,6 +78,12 @@ internal sealed class GuidPool
 			return remembered;
 		}
 
+		return null;
+	}
+
+	public Guid? For(string key)
+	{
+		if (Remember(key) is { } known) return known;
 		foreach (var candidate in _pool)
 		{
 			if (_taken.ContainsValue(candidate)) continue;
@@ -205,9 +215,8 @@ internal static class Alarm
 
 		var s = severity.Value;
 		var margin = Math.Max(0.5, 0.03 * Math.Max(1, crit));
-		if (s >= crit) return Critical;
-		if (s >= warn) return prior == Critical && s >= crit - margin ? Critical : Warning;
-		if (s >= warn - margin && prior >= Warning) return Warning;
+		if (s >= crit || (prior == Critical && s >= crit - Math.Min(margin, crit / 2))) return Critical;
+		if (s >= warn || (prior >= Warning && s >= warn - Math.Min(margin, warn / 2))) return Warning;
 		return Normal;
 	}
 
