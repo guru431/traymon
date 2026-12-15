@@ -47,6 +47,8 @@ public sealed record RaidDisk(string Name, double? Temp, string Serial, string H
 	public bool Asleep { get; init; }
 	internal string Port { get; init; }
 	internal bool ConflictingHealth { get; init; }
+	internal DateTime? HealthAt { get; init; }
+	internal bool PreviousHealth { get; init; }
 	internal string SourceKey => string.IsNullOrWhiteSpace(Serial) ? "@port/" + Port :
 		Serial.StartsWith('@') ? "@" + Serial : Serial;
 }

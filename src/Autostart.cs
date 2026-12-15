@@ -129,7 +129,7 @@ internal static class Autostart
 			dynamic folder = service.GetFolder("\\");
 			dynamic task;
 			try { task = folder.GetTask(TaskName); }
-			catch (COMException ex) when (ex.HResult == TaskNotFound) { return TaskState.None; }
+			catch (Exception ex) when (ex.HResult == TaskNotFound) { return TaskState.None; }
 
 			return InspectTask((object)task, ExePath, IsCurrentUser, out command, out note);
 		}

@@ -601,7 +601,7 @@ public sealed class RegressionTests
 			var state = new TrayState();
 			var file = Path.Combine(folder.FullName, "trail.csv");
 			var backup = file + ".old";
-			const string header = "time;id;value;unit;severity;status;measured_at";
+			const string header = "time;id;value;unit;severity;status;measured_at;level";
 			var batchType = typeof(TrayApp).GetNestedType("LogBatch", BindingFlags.NonPublic);
 			void Append() => state.Call("EnqueueLog", Activator.CreateInstance(batchType, file, 100L, "next-row\n"));
 			File.WriteAllText(file, "legacy\n");

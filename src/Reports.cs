@@ -12,6 +12,7 @@ internal sealed partial class TrayApp
 		var ci = CultureInfo.InvariantCulture;
 		var text = new StringBuilder();
 		text.AppendLine($"TrayMon {Version} — обезличенный отчёт");
+		text.AppendLine($"Снимок {DateTimeOffset.Now:dd.MM.yyyy HH:mm:ss zzz}");
 		text.AppendLine($"права: {(IsElevated ? "администратор" : "обычный пользователь")}");
 		text.AppendLine($"драйвер: {(_lhm is null ? "не открыт" : _lhm.Disabled ? "выключен" : !_lhm.Available ? "недоступен" : _lhm.DriverBlocked ? "заблокирован" : !IsElevated ? "недостаточно прав" : "загружен")}");
 		text.AppendLine($"GPU: {_r.Gpus.Count}; smartctl: {(_hdd?.Available == true ? "найден" : "недоступен")}; ИБП: {(_r.Ups.Answered ? "отвечает" : "нет ответа")}");
@@ -39,22 +40,28 @@ internal sealed partial class TrayApp
 		return text.ToString();
 	}
 
+	private static string PublicName(IconSlot slot) =>
+		$"{(slot.Guid == Guid.Empty ? "--" : slot.Guid.ToString()[^2..])} {slot.Metric.Label} {slot.SourceNumber}";
+
 	private void AppendPublicSlots(StringBuilder text)
 	{
 		foreach (var slot in _order)
 		{
-			var number = ReferenceEquals(slot.Metric, WorstMetric) ? slot.LastSeverity : slot.LastValue;
+			var number = slot.LastValue;
 			var value = number?.ToString("0.##", CultureInfo.InvariantCulture) ?? "—";
 			var unit = slot.LastUnit is "%" or "ГБ" or "ТБ" or "°C" or "об/мин" or "Мбит/с" or "МБ/с" or "ч"
-				? slot.LastUnit : slot.Metric.Unit;
+				? slot.LastUnit : slot.Metric == NetMetric ? "Мбит/с"
+				: slot.Metric == FreeMetric || slot.Metric == RamMetric || slot.Metric == VramMetric ? "ГБ"
+				: slot.Metric.Inverted ? "%" : slot.Metric.Unit;
 			var age = slot.StatsStamp > 0 && (Snapshot(slot, out _, out _) || slot.Pool is not null)
 				? $"; снимку {Math.Max(0, NowMs - slot.StatsStamp) / 1000} с" : "";
-			var reason = !slot.Dead ? "" : Stale(slot, out _) ? "; снимок устарел"
+			var reason = slot.Waiting || AwaitingReader(slot) ? "; ожидание после сна"
+				: !slot.Dead ? "" : Stale(slot, out _) ? "; снимок устарел"
 				: slot.Id is "cpu.temp" || ReferenceEquals(slot.Metric, FanMetric)
 					? _lhm?.Disabled == true ? "; драйвер выключен" : !IsElevated ? "; недостаточно прав" : "; датчик недоступен"
 				: "; источник не ответил";
-			text.AppendLine($"  {(slot.Settings.Enabled ? "on " : "off")} {slot.Guid.ToString()[^2..]} " +
-				$"{slot.Metric.Label} {slot.SourceNumber}: {value} {unit}; {Alarm.Name(slot.Level)}{age}{reason}");
+			text.AppendLine($"  {(slot.Settings.Enabled && slot.Guid != Guid.Empty ? "on " : "off")} {PublicName(slot)}: " +
+				$"{value} {unit}; {Alarm.Name(slot.Level)}{age}{reason}");
 		}
 	}
 }

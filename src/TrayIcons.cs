@@ -353,15 +353,15 @@ public sealed class TrayValueIcon : IDisposable
 	/// The icon is chosen by the caller: "TrayMon is running" and "mains power is back" were
 	/// both delivered under a warning triangle, which is a lie about both.
 	/// </summary>
-	public void Notify(string title, string message, bool warning = true)
+	public bool Notify(string title, string message, bool warning = true)
 	{
-		if (!_added) return;
+		if (!_added) return false;
 		var data = NewData();
 		data.uFlags |= NIF_INFO;
 		data.szInfoTitle = Cut(title, 63);
 		data.szInfo = Cut(message, 255);
 		data.dwInfoFlags = warning ? NIIF_WARNING : NIIF_INFO;
-		Shell_NotifyIcon(NIM_MODIFY, ref data);
+		return Shell_NotifyIcon(NIM_MODIFY, ref data);
 	}
 
 	private static string Cut(string s, int max) =>
@@ -597,6 +597,7 @@ public sealed class TrayValueIcon : IDisposable
 	/// <summary>The tray and the appearance preview use exactly the same pixel renderer.</summary>
 	internal static void PaintIcon(Graphics g, int side, string text, Color plate, Color? requestedInk, int level)
 	{
+		if (level == Alarm.Dead) text = "—";
 		g.Clear(Color.Transparent);
 		g.SmoothingMode = SmoothingMode.AntiAlias;
 		g.FillPath(Ink(plate), Outline(side));
@@ -618,9 +619,33 @@ public sealed class TrayValueIcon : IDisposable
 		// happen — the families that can reach 10000 switch to a bigger unit and say so in their
 		// caption — but a step for it beats the previous behaviour, which drew the number off
 		// both edges of the plate and lost the first digit as well as the last.
-		var step = text.Length > 4 ? 3 : text.Length > 3 ? 2 : text.Length > 2 ? 1 : 0;
+		var longDays = text.Length == 4 && (text.EndsWith('д') || text == "999+");
+		if (longDays && side is >= 16 and < 24)
+		{
+			// At 16 px Segoe UI either clips the suffix or joins all three digits.
+			DrawSmallDays(g, brush, side, text);
+			return;
+		}
+		var step = text.Length > 4 || longDays ? 3 : text.Length > 3 ? 2 : text.Length > 2 ? 1 : 0;
 		g.DrawString(text, Digit(side, step), brush, new RectangleF(0, 0, side, side), Centered);
 
+	}
+
+	private static void DrawSmallDays(Graphics g, Brush ink, int side, string text)
+	{
+		// Five rows of three pixels per digit, one column between characters.
+		ReadOnlySpan<int> digits = [0x75557, 0x26227, 0x71747, 0x71717, 0x55711,
+			0x74717, 0x74757, 0x71111, 0x75757, 0x75717];
+		var x = (side - 16) / 2;
+		var y = (side - 6) / 2;
+		for (var i = 0; i < 4; i++)
+		{
+			var glyph = text[i] switch { 'д' => 0x0666F9, '+' => 0x002720, _ => digits[text[i] - '0'] << 5 };
+			for (var row = 0; row < 6; row++)
+			for (var col = 0; col < 4; col++)
+				if ((glyph & (1 << (23 - row * 4 - col))) != 0)
+					g.FillRectangle(ink, x + col + 4 * i, y + row, 1, 1);
+		}
 	}
 
 	/// <summary>A small triangle in a corner: the shape that says "alarm" without a colour.</summary>

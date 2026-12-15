@@ -186,7 +186,7 @@ function Get-IconLabels([string[]]$lines) {
         }
         if ($line -match '^\s*tick \d+:') { $labels += 'tick N:'; continue }
         if ($line -match '^icons: ') { $labels += (($line -replace '\d+', 'N') -replace '\s+', ' ').Trim(); continue }
-        if ($line -match '^\s+(on|off)\s+[0-9A-Fa-f]{2}\s+(.+?)\s+\d+:\s+') { $labels += 'slot ' + $Matches[2]; continue }
+        if ($line -match '^\s+(on|off)\s+(?:[0-9A-Fa-f]{2}|--)\s+(.+?)\s+\d+:\s+') { $labels += 'slot ' + $Matches[2]; continue }
         if ($line -match '^shell not touched') { $labels += 'shell not touched'; continue }
         if ($line -match '^tick [\d.]+ ms') { $labels += 'tick N ms'; continue }
         if ($line -match '^\s+last error:') { $labels += 'last error'; continue }

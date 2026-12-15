@@ -49,7 +49,9 @@ public sealed class ReadmeOutputTests
 			. ([scriptblock]::Create($function.Extent.Text))
 			$labels = Get-IconLabels @('icons: 1 shown of 2 known   ticks: 1   errors: 0',
 			    '  on 01 Температура CPU 1: 42 °C; норма',
-			    '  off 31 Том 2: 12 МБ/с; норма')
+			    '  off 31 Том 2: 12 МБ/с; норма',
+			    '  off -- Свободно 9: 1 ГБ; красный')
+			if ('slot Свободно' -notin $labels) { throw 'Expected source without a tray position lost' }
 			if ('slot Температура CPU' -notin $labels -or 'slot Том' -notin $labels) { throw 'Public metric names lost' }
 			$labels = Get-IconLabels @('icons: 1 shown of 1 known   ticks: 1   errors: 0',
 			    '  on 01 disk.old-id 42 норма Disk')

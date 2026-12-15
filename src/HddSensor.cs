@@ -156,7 +156,7 @@ public sealed class HddSensor
 			{
 				asleep++;
 				if (!_lastAwake.TryGetValue(port, out var last)) { unseen++; continue; }
-				answers.Add((last.SourceKey, last with { Temp = null, Asleep = true }));
+				answers.Add((last.SourceKey, last with { Temp = null, Asleep = true, PreviousHealth = true }));
 				continue;
 			}
 
@@ -175,10 +175,23 @@ public sealed class HddSensor
 			var serial = Text(root, "serial_number") ?? "";
 			var name = Text(root, "model_name") ?? Text(root, "device_model") ?? "RAID disk";
 			var disk = new RaidDisk(name.Trim(), temp, serial, health) { Port = port };
-			_lastAwake[port] = disk;
 			answers.Add((disk.SourceKey, disk));
 		}
 		disks = Distinct(answers);
+		// Resolve simultaneous replies first. A new verdict on any port supersedes history.
+		for (var i = 0; i < disks.Count; i++)
+		{
+			var disk = disks[i];
+			if (disk.Asleep) continue;
+			if (disk.Health.Length != 0)
+				disk = disk with { HealthAt = DateTime.Now };
+			else if (!string.IsNullOrWhiteSpace(disk.Serial) &&
+				_lastAwake.Values.FirstOrDefault(d => d.SourceKey == disk.SourceKey) is { HealthAt: not null } previous)
+				disk = disk with { Health = previous.Health, HealthAt = previous.HealthAt, PreviousHealth = true };
+			disks[i] = disk;
+			foreach (var answer in answers.Where(a => a.Key.Equals(disk.SourceKey, StringComparison.OrdinalIgnoreCase)))
+				_lastAwake[answer.Disk.Port] = disk with { Port = answer.Disk.Port };
+		}
 		if (disks.Any(d => d.ConflictingHealth)) LastError = "разные вердикты SMART для одного серийного номера";
 
 		// Nothing answered: the controller or the disks changed, so look again next time. A disk

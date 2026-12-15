@@ -52,8 +52,11 @@ deliberately share the colour of directly attached disks:
 | GB ×N | free space per volume, GB (TB past 1000 GB, unit in the caption) | olive | 85 / 95 % used, or less than a configured number of GB left |
 | UPS | UPS battery charge, % | steel | 50 / 25 % charge, on battery, bypass, AVR, eco mode or a worn battery |
 | BAT | laptop battery charge, % | moss | 40 / 15 % charge while on battery |
-| h | uptime since last reboot | slate | never highlighted |
+| h | uptime in hours, days from 99 h (`4д`, capped at `999+`) | slate | never highlighted |
 | ! | worst state across all icons | dark cyan | 78 / 100 arbitrary units |
+
+A positive amount below 1 GB appears as `<1` with MB in the tooltip and notification.
+Only zero shows as `0`. The summary and CSV retain hours and GB.
 
 The summary scale is built so that **78 is any metric's own yellow threshold and 100 is its own
 red**, whatever those thresholds are set to. The number is in those arbitrary units, not a
@@ -165,6 +168,20 @@ agent that never answered, a volume not plugged in) gets a grey icon with its re
 being nowhere. Everything is optional by default — a fresh machine must not raise an alarm for
 every technology it does not have.
 
+The first reading is not a recovery. After a day without a reading, an expected source
+releases its tray position but keeps its loss history and `dead` rows for this session.
+Expected free-space sources get unassigned positions first. Expected sources without an
+icon are named in the summary and still contribute to alarms. After sleep, the summary
+keeps outstanding alerts marked as pending until a new reading or timeout.
+
+Each condition has its own hysteresis. An unknown UPS mode cannot confirm mains recovery.
+Missing runtime does not clear a low-runtime alarm. Minutes and seconds distinguish readings
+near the five-minute boundary. A partial reply keeps the dated SMART verdict for an identified
+RAID disk and outstanding wear or spare warnings for an NVMe drive with a unique serial.
+Losing a working GPU tachometer turns its icon grey. Duty alone is used only if RPM was never available.
+Unknown network bandwidth leaves traffic visible, CSV severity blank and the source unranked.
+Resuming the calculation does not duplicate the original alarm.
+
 **Nobody sees balloons while the session is locked or disconnected.** On coming back, if anything
 went into the red or an expected source went quiet meanwhile, the program says once how many, and
 how many are red now. The count covers the whole absence. Expected-source losses and returns
@@ -179,7 +196,7 @@ picking the warning colour by hand used to give a healthy metric the alarm shape
 
 Right-click any icon. The root menu holds the frequent things — "Настроить этот значок ▸"
 (appearance, rename, thresholds, a gigabytes-left threshold for free space,
-the standstill policy for fans, highlight on/off, notify on red, mark as expected), hide this
+the standstill policy for fans, threshold alarms on/off, notify on red, mark as expected), hide this
 icon, the full list of icons grouped and in a stable order, a summary window (also on left click;
 on the summary icon it is ordered by severity), "poll now" — and everything about the installation
 lives in "Программа ▸": start with Windows, desktop shortcut, open and re-read the settings file,
@@ -187,10 +204,21 @@ diagnostics, about, uninstall. Then "Выход".
 
 Thresholds are not offered where there is nothing to set: fans alarm only on standing still,
 volumes and uptime never alarm at all, and the summary icon's colour is the worst plate's. Switching
-the highlight off keeps whatever thresholds were configured. "Poll now" also rediscovers the disks
+threshold alarms off keeps the configured limits and notification preferences, and suspends
+the alarm colour, threshold messages and contribution to the summary. Expected-source events
+and UPS state changes remain independent. The battery checkbox retains its setting on mains.
+Enabling notifications for both the summary and the same source produces one message. "Poll now" also rediscovers the disks
 behind the controller and restores SNMP OIDs the agent once refused. The diagnostics window also
 shows what the program's own cycles went to, by source and drawing, as shares — a hint where to
 look; the paired measurement in `docs/measuring.md` is what decides.
+
+Click the summary icon for a list of alarms, missing expected sources and full details,
+including release limits for held alarms. F5 or **Обновить** refreshes a timestamped summary
+or diagnostics snapshot from existing readings. Diagnostics distinguishes attempts from successful
+responses, lists current and last successful CSV destinations and offers **Проверить уведомление**
+to send a test balloon without recording an alarm. **Опросить фоновые датчики сейчас** requests CPU
+temperature, fans, disks, RAID, UPS, space and eligible I/O processes. Results appear on the next
+tick after each reply. CPU load, RAM, GPU and network stay on schedule.
 
 **"Оформление…"** groups the background, automatic/light/dark digits, and the window/menu theme.
 It previews the real 16/24/32 px renderer in all four states with contrast ratios. Automatic digits
@@ -249,7 +277,7 @@ Everything is written to `TrayMon.json` next to the executable:
 ```
 
 Icon ids: `cpu`, `ram`, `cpu.temp`, `gpu.<card key>`, `vram.<card key>`, `gpu.temp.<card key>`,
-`fan.gpu.<card key>`, `disk.<model>@<serial>`, `disk.raid.<serial>` — or `disk.raid.<index>` when the disk reports no serial number —
+`fan.gpu.<card key>`, `disk.<model>@<serial>`, `disk.raid.<serial>` — or `disk.raid.@port/<type>/<device>` with escaped components when there is no serial —
 `fan.<chip>/<sensor name>`, `net.<adapter description>`, `vol.<drive letter>`,
 `free.<drive letter>`, `ups`, `battery`, `uptime`, `worst`.
 
@@ -266,9 +294,14 @@ always includes the chip — it used to be the bare name while that name was uni
 back and forth as a second SuperIO chip appeared and went. Older ids (`gpu.0`, `fan.Fan #1`) are
 carried over automatically on the first run of this version.
 
+Use **Копировать локальный ключ TrayMon.json** in the icon menu to get the exact RAID
+key. Diagnostics lists unmatched numeric keys from older versions. They are never reassigned by index.
+Opening settings from the menu creates the initial file with current visibility. Reload before
+that leaves the initial choices intact. Threshold changes immediately update the summary and CSV.
+
 Per-icon fields: `Enabled`, `Color`, `Label`, `Ink`, `Warn`, `Crit`, `Alerts`, `NotifyOnCritical`,
 `Required`, `Stall` (`zero-ok` or `off`), `WarnGb` / `CritGb` (free space only). `Alerts: false`
-switches threshold colouring off without touching the thresholds. Unusable values are dropped
+disables threshold alarms and preserves the limits. Unusable values are dropped
 and reported in the diagnostics window: a number outside 0…10⁶ (an overflowing `1e400` included),
 a red threshold on the wrong side of the yellow one — and a lone `Warn` or `Crit` that makes such
 a pair together with the built-in threshold (`"Crit": 50` on a RAID disk, whose built-in yellow is
@@ -280,6 +313,11 @@ and the "could not be read" dialog is reserved for a file that really did not pa
 A disk that reports its own temperature limits (NVMe WCTEMP/CCTEMP) is judged by them instead of
 the built-in 60/70 °C — an NVMe drive under load runs at 60–70 as a matter of course. The tooltip
 shows them, "Пороги…" offers them as current, and your own `Warn`/`Crit` still win.
+The disk menu can clear just this pair to follow hardware limits again, with built-in limits
+as fallback. Both threshold fields accept a point or comma in the UI. JSON uses a point.
+The UI and diagnostics warn about thresholds above 100% for bounded percentages such as CPU
+load. This excludes temperatures and relative network load. Diagnostics also shows effective
+values for rejected intervals, UPS port and timeout, and log size.
 
 The file is written in UTF-8 with Cyrillic as itself: a caption typed into "Переименовать…" used to
 land in it as `Пр…`.
@@ -318,13 +356,16 @@ somebody had deliberately silenced.
   and `--once`. The corrected scan is persisted on the next settings save.
 - `Sensors.UseSensorDriver` — `false` keeps LibreHardwareMonitor, and the WinRing0 driver it
   loads, unopened. CPU temperature, motherboard fans and NVMe wear then have no source and say so.
-- `Log` — `time;id;value;unit;severity;status;measured_at`, one row per source with a confirmed
+- `Log` — `time;id;value;unit;severity;status;measured_at;level`, one row per source with a confirmed
   reading or state, including the summary. Values use fixed units. GPU duty uses `duty.fan.gpu.*`,
   and RPM uses `fan.gpu.*`. IDs are quoted and timestamps have a UTC offset. `ok` means a fresh
   state was accepted on this tick, including a cached snapshot. Use `measured_at` to identify new
   measurements. `dead` means the source went away, and value and
   severity empty, `measured_at` its last measurement (such rows used to simply stop); or `stale` —
   the previous value, while a background poll has not answered yet after the machine slept.
+  `level` includes hysteresis. Values −2, −1, 0, 1 and 2 mean unknown, missing, normal, warning
+  and critical respectively. On a header change the old file moves to the first unused name
+  among `.old`, `.old.1`, `.old.2` and so on.
   **Floor** of 30 s, not a ceiling; the file rolls over to `.1` before exceeding `MaxMb`. Failed and refused batches are counted in
   Diagnostics. Writes run on a
   background thread, because on a network share it used to block the whole poll. The rule
@@ -403,7 +444,7 @@ and costs the UI thread nothing.
 A source that is not there — the SNMP agent defaults to the loopback, `smartctl.exe` may never
 have been copied — is polled every five minutes instead of every thirty seconds after five
 failures in a row. That only acts on the UPS: the RAID disks are polled every ten minutes anyway,
-longer than the back-off. "Опросить датчики сейчас" (poll now) resets it immediately.
+longer than the back-off. "Опросить фоновые датчики сейчас" (poll now) resets it immediately.
 
 Uptime used to be `\System\System Up Time` and cost 5.7 ms per tick against 1.8, because one
 collect gathers **every** object the query mentions and the `System` object carries the process
@@ -501,7 +542,8 @@ tries `NIM_MODIFY` and retries later. Without that, two timeouts during logon, w
 when `explorer.exe` is busiest, cost the icons their GUIDs for the whole session.
 
 **Two copies must not run at once, and the program prevents it.** A GUID belongs to the icon,
-not the process: a second instance would take the icons away from the first.
+and is exclusive to that icon. A second launch offers to open the existing instance's
+summary in the same Windows session, then exits.
 
 **Do not change or renumber the GUIDs in `Program.cs`.** Windows keeps the icon's position
 against the pair "path to exe + GUID". A restart of `explorer.exe` is handled: the shell
@@ -576,9 +618,12 @@ not warmed — is not a steady-state measurement and two builds cannot be compar
 warm one is a first approximation of the steady state, though it still does not include the
 price of the icons.
 
+`--once --report` prints only the anonymized snapshot used by the public-report preview after one tick.
+
 `--once --icons` additionally runs a real tick of the icon layer without registering anything
-in the tray and prints the transitions between ticks, then which slot got which GUID, what would
-be drawn and what the tooltip says; `--ticks N` runs several with a real pause between them, so
+in the tray. Transitions and final rows share the GUID suffix, neutral metric and source number.
+An expected source with no tray position shows `--` in place of the suffix.
+`--ticks N` runs several ticks with real spacing, so
 fading, a source coming back to life and non-garbage rate counters are visible. A non-zero exit
 code means the icon layer threw somewhere — the report used to print and return success. The tick
 is dearer here than in the running program on purpose: the background reads happen *inside* it, so
@@ -601,7 +646,9 @@ two buttons named after the action. (It used to be Yes / No / Cancel, where "No"
 — it only meant "keep TrayMon.json".) Only our own things are removed: the scheduled task if it
 starts **this** copy, the desktop shortcut if it points at it, and the tray positions keyed by
 "path to exe + GUID". Anything belonging to another installation is left alone and the report says
-so; so is a shortcut whose target could not be read. After that, delete the executable and its folder. Deleting the executable alone is not enough
+so. Unreadable shortcuts stay in place. After exit, check the folder and copy any settings, CSV logs
+and backups you want to keep elsewhere before removing program files. The report lists the paths.
+Deleting the executable alone is not enough
 — the task would remain, launching a file that no longer exists at every logon.
 
 The autostart checkbox reflects what the scheduler actually holds: the task must be enabled, carry

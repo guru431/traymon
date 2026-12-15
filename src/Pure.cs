@@ -214,11 +214,13 @@ internal static class Alarm
 		if (!alerts || !double.IsFinite(warn) || !double.IsFinite(crit) || crit <= warn) return Normal;
 
 		var s = severity.Value;
-		var margin = Math.Max(0.5, 0.03 * Math.Max(1, crit));
-		if (s >= crit || (prior == Critical && s >= crit - Math.Min(margin, crit / 2))) return Critical;
-		if (s >= warn || (prior >= Warning && s >= warn - Math.Min(margin, warn / 2))) return Warning;
+		if (s >= crit || (prior == Critical && s >= Release(crit, crit))) return Critical;
+		if (s >= warn || (prior >= Warning && s >= Release(warn, crit))) return Warning;
 		return Normal;
 	}
+
+	internal static double Release(double threshold, double crit) =>
+		threshold - Math.Min(Math.Max(0.5, 0.03 * Math.Max(1, crit)), threshold / 2);
 
 	public static string Name(int level) => level switch
 	{
@@ -250,7 +252,7 @@ internal static class Scale
 		if (!severity.HasValue) return null;
 		if (crit <= 0 || warn >= crit) return null;
 		var v = severity.Value;
-		if (v <= 0) return 0;
+		if (v < 0) return 0;
 		if (v < warn) return Yellow * v / warn;
 		if (v < crit) return Yellow + (Red - Yellow) * (v - warn) / (crit - warn);
 		return Math.Min(Red + (Red - Yellow) * (v - crit) / (crit - warn), Ceiling);
@@ -287,8 +289,9 @@ internal static class Steps
 
 	/// <summary>Under five minutes of runtime on the UPS — red whatever the charge says — and, once
 	/// red, until five and a half.</summary>
+	public const double RuntimeLimit = 5, RuntimeRelease = 5.5;
 	public static bool ShortRuntime(double? minutes, int prior) =>
-		minutes is double m && (m < 5 || (prior >= Alarm.Critical && m < 5.5));
+		minutes is double m && (m < RuntimeLimit || (prior >= Alarm.Critical && m < RuntimeRelease));
 }
 
 /// <summary>

@@ -15,7 +15,7 @@ internal static class Program
 	private static int Main(string[] args)
 	{
 		if (Has(args, "--once"))
-			return RunOnce(Has(args, "--icons"), Number(args, "--ticks", 1));
+			return RunOnce(Has(args, "--icons"), Number(args, "--ticks", 1), Has(args, "--report"));
 
 		// Measurement mode, described in docs/measuring.md and nowhere in the README: the only honest way
 		// to compare two builds on a machine under load is to run them side by side, and two
@@ -31,13 +31,13 @@ internal static class Program
 		// Local\ scopes this to the logon session, which is also the scope of a tray.
 		var first = true;
 		using var single = measure ? null : new Mutex(true, @"Local\TrayMon.SingleInstance", out first);
+		using var summary = measure ? null : new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\TrayMon.OpenSummary");
 		if (!first)
 		{
-			MessageBox.Show(
-				"TrayMon уже запущен в этом сеансе.\n\n" +
-				"Второй экземпляр забрал бы значки у первого: позиция значка в трее принадлежит\n" +
-				"паре «путь к exe + GUID», а не процессу.",
-				"TrayMon", MessageBoxButtons.OK, MessageBoxIcon.Information);
+			if (MessageBox.Show("TrayMon уже работает. Меню открывается правой кнопкой по значку у часов, " +
+				"в том числе под стрелкой скрытых значков.\n\nОткрыть сводку в работающей программе?",
+				"TrayMon", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+				summary.Set();
 			return 2;
 		}
 
@@ -51,11 +51,13 @@ internal static class Program
 		AppDomain.CurrentDomain.UnhandledException += (_, e) => Fatal(e.ExceptionObject as Exception);
 
 		_app = new TrayApp();
+		var listener = summary is null ? null : ThreadPool.RegisterWaitForSingleObject(summary,
+			(_, _) => _app.RequestSummary(), null, Timeout.Infinite, executeOnlyOnce: false);
 		// Disposed explicitly rather than left to whoever owns the context: Dispose is what
 		// sends NIM_DELETE, and an icon that is not deleted stays in the tray as a ghost until
 		// the shell notices the process is gone.
 		try { Application.Run(_app); }
-		finally { _app.Dispose(); }
+		finally { listener?.Unregister(null); _app.Dispose(); }
 		return 0;
 	}
 
@@ -90,7 +92,7 @@ internal static class Program
 	/// Paths and addresses are redacted here: this output goes into public issue trackers.
 	/// The unredacted version is the "Диагностика…" window, which stays on the machine.
 	/// </summary>
-	private static int RunOnce(bool withIcons, int ticks)
+	private static int RunOnce(bool withIcons, int ticks, bool report)
 	{
 		AttachConsole(-1);   // ATTACH_PARENT_PROCESS — a WinExe has no console of its own
 		var ci = CultureInfo.InvariantCulture;
@@ -125,6 +127,13 @@ internal static class Program
 		var disk = new DiskSensor();
 		var hdd = new HddSensor(config.Tools);
 		var ups = new UpsSensor(config.Ups);
+		if (report)
+		{
+			using var snapshot = new TrayApp(perf, gpu, lhm, disk, hdd, ups, config);
+			snapshot.ReadSnapshot();
+			Say(snapshot.PublicDiagnostics());
+			return snapshot.Errors == 0 ? 0 : 1;
+		}
 
 		Thread.Sleep(1000);   // PDH needs two samples for a rate counter
 		for (var pass = 0; pass < 2; pass++)
@@ -190,7 +199,7 @@ internal static class Program
 		foreach (var v in r.Volumes)
 			Say($"volume   {v.Name,-4} R {(v.ReadMb?.ToString("0.00", ci) ?? "—").PadLeft(8)} / W {(v.WriteMb?.ToString("0.00", ci) ?? "—").PadLeft(8)} MB/s");
 		foreach (var s in r.Space)
-			Say($"free     {s.Name,-4} {s.FreeGb.ToString("0", ci).PadLeft(6)} of {s.TotalGb.ToString("0", ci)} GB");
+			Say($"free     {s.Name,-4} {(s.FreeGb is > 0 and < 1 ? "<1" : s.FreeGb.ToString("0", ci)),6} of {s.TotalGb.ToString("0", ci)} GB");
 		Say($"uptime   {(r.UptimeHours.HasValue ? r.UptimeHours.Value.ToString("0.0", ci) + " h" : "—")}");
 		Say($"top io   {string.Join(", ", r.TopIo.Select(t => $"{t.Name} {t.Mb.ToString("0.0", ci)}"))}");
 		if (r.Battery is not null)
@@ -238,7 +247,7 @@ internal static class Program
 			// numbers were noise), and a second Computer.Open() in the same process opened the
 			// ring-0 driver twice for no reason.
 			using var dry = new TrayApp(perf, gpu, lhm, disk, hdd, ups, config);
-			Console.WriteLine(dry.DryRun(ticks, hide));
+			Say(dry.DryRun(ticks, hide));
 			failures = dry.Errors;
 		}
 		Say("");
@@ -658,6 +667,12 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 		public int SourceNumber;
 		public string ReadFailure;
 		public int GbLevel;
+		public int PercentLevel;
+		public int? BeforeGap;
+		public bool HasTachometer;
+		public bool Waiting;
+		public bool NeverAnswered;
+		public DateTime? WearAlarmAt, SpareAlarmAt;
 		public bool SuppressAlarm;
 		public string UpsEvent;
 		public bool UpsCritical;
@@ -732,6 +747,7 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 		/// <summary>Tick on which something else already notified about this slot, so one event
 		/// does not produce both a special message and a generic threshold one.</summary>
 		public long NotifiedTick = -1;
+		public long ResumedCriticalTick = -1;
 	}
 
 	private Config _config;
@@ -876,6 +892,7 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	private int _logDropped, _logFailed, _logRejected;
 	private string _logLastError;
 	private DateTimeOffset? _logSucceededAt, _logFailedAt;
+	private string _logSucceededPath;
 
 	/// <summary>Guards against re-entering the tick from a modal dialog's own message loop.</summary>
 	private bool _inTick;
@@ -1232,11 +1249,11 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 				// is worth seeing is what moved afterwards — fading, coming back, changing level.
 				if (i == 0) continue;
 				report.AppendLine($"  tick {(i + 1).ToString(CultureInfo.InvariantCulture)}: " +
-								  $"metric {index + 1} {(known ? was : "—")} → {now}");
+								  $"{PublicName(slot)} {(known ? was : "—")} → {now}");
 			}
 		}
 
-		report.AppendLine($"icons: {_order.Count(s => s.Settings.Enabled)} shown of {_order.Count} known" +
+		report.AppendLine($"icons: {_order.Count(s => s.Settings.Enabled && s.Guid != Guid.Empty)} shown of {_order.Count} known" +
 						  $"   ticks: {ticks}   errors: {_tickErrors}");
 		AppendPublicSlots(report);
 		foreach (var line in Overflows()) report.AppendLine("  " + line);
@@ -1260,6 +1277,8 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	/// <summary>Errors caught during this run, so <c>--once --icons</c> can fail instead of
 	/// printing a report and returning success.</summary>
 	public int Errors => _tickErrors;
+
+	internal void ReadSnapshot() => OnTick(null, EventArgs.Empty);
 
 	// ---- the tick ----
 
@@ -1473,7 +1492,7 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	private bool Expect(string id)
 	{
 		// An unproven old owner must not reserve a GUID that a newly identified disk needs.
-		if (LegacyDiskId(id)) return false;
+		if (LegacyDiskId(id) || LegacyRaidIndex(id)) return false;
 		switch (id)
 		{
 			case "cpu.temp": Slot(id, CpuTempMetric, CpuTempGuid); return true;
@@ -1489,7 +1508,7 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 			// placeholder under the old id would stay behind as a grey ghost holding a GUID.
 			var old = pool.Id == "fan" ? !key.Contains('/') : card && key.Length != 8 && key.All(char.IsDigit);
 			if (key.Length == 0 || old) return false;
-			// Null when the pool is full: a slot can still come free, so that id is asked again.
+			// A required source can retain its history even without a tray position.
 			Pooled(id, metric, pool, key, pool.Id == "free" ? $"Свободно {key}" : card ? metric.Label : key);
 			return true;
 		}
@@ -1498,6 +1517,10 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 
 	private static bool LegacyDiskId(string id) =>
 		id.StartsWith("disk.", StringComparison.Ordinal) && !id.StartsWith("disk.raid.", StringComparison.Ordinal) && !id.Contains('@');
+
+	private static bool LegacyRaidIndex(string id) =>
+		id.StartsWith("disk.raid.", StringComparison.Ordinal) &&
+		int.TryParse(id.AsSpan("disk.raid.".Length), NumberStyles.None, CultureInfo.InvariantCulture, out _);
 
 	/// <summary>
 	/// Whether this deadline has passed, moving it on if it has. Wall clock, so a source keeps its
@@ -1568,7 +1591,12 @@ private int _reloadAttempts;
 		// Only when there is a sensor library to read at all. A machine with no NVIDIA card used
 		// to carry three permanent grey dashes and one without an elevated token a fourth, while
 		// the README promised the opposite. What is missing now says why, in the tooltip.
-		if (!_lhm.Available) return;
+		if (_lhm?.Available != true)
+		{
+			if (_config.Icons.TryGetValue("cpu.temp", out var requested) && requested.Enabled)
+				Slot("cpu.temp", CpuTempMetric, CpuTempGuid);
+			return;
+		}
 		var slow = _r.Slow;
 		var cpuTemp = Slot("cpu.temp", CpuTempMetric, CpuTempGuid);
 		if (slowFresh) Record(cpuTemp, slow.CpuTemp, unit: "°C", stamp: _r.SlowAt);
@@ -1599,6 +1627,8 @@ private int _reloadAttempts;
 			if (!slot.Dead)
 			{
 				slot.Dead = true;
+				slot.NeverAnswered = slot.MeasuredAt == default;
+				slot.PercentLevel = Alarm.Normal;
 				// What it last said, and when. "— the adapter is gone from the system" answers
 				// half the question; the other half is what it was showing before it went.
 				if (slot.LastText is not null) { slot.FarewellText = slot.LastText; slot.FarewellAt = slot.MeasuredAt; }
@@ -1630,7 +1660,13 @@ private int _reloadAttempts;
 			if (CarriesMenu(slot) && _order.Count(CarriesMenu) <= 1) continue;
 			slot.Icon?.Dispose();
 			slot.Icon = null;
-			slot.Pool.Release(slot.PoolKey);
+			if (slot.Guid != Guid.Empty) slot.Pool.Release(slot.PoolKey);
+			if (slot.Settings.Required == true)
+			{
+				// Return just the tray position. CSV and recovery still belong to the source.
+				slot.Guid = Guid.Empty;
+				continue;
+			}
 			_slots.Remove(slot.Id);
 			_order.RemoveAt(i);
 		}
@@ -1646,7 +1682,11 @@ private int _reloadAttempts;
 	{
 		// A reader that has not come back is a different story from a source that answered
 		// "nothing", and the icon is the only place either of them is visible.
+		if (slot.Id == "cpu.temp" && _lhm?.Disabled == true) return SensorHint("датчик отключён");
+		if (Snapshot(slot, out var stamp, out _) && stamp == 0 && slot.MeasuredAt == default)
+			return "ожидание первого ответа";
 		if (Stale(slot, out var stale)) return stale;
+		if (slot.Metric == GpuFanMetric && slot.ReadFailure is not null) return slot.ReadFailure;
 		if (slot.Metric == NetMetric || slot.Metric == VolumeMetric)
 		{
 			if (_r.IoCollectFailed) return "сбой запроса PDH";
@@ -1663,12 +1703,14 @@ private int _reloadAttempts;
 		if (slot.Id.StartsWith("disk.raid.", StringComparison.Ordinal))
 			return _hdd.LastError ?? "диск за RAID не отвечает";
 		if (slot.Id.StartsWith("disk.", StringComparison.Ordinal))
-			return _disk.LastError ?? "диск не отдал температуру";
-		if (slot.Id.StartsWith("fan.gpu", StringComparison.Ordinal)) return _gpu.LastError ?? "видеокарта не отвечает";
+			return _disk?.LastError ?? "диск не отдал температуру";
+		if (slot.Metric == GpuFanMetric)
+			return _r.Gpus.Any(g => (g.Key ?? g.Index.ToString(CultureInfo.InvariantCulture)) == slot.PoolKey)
+				? "карта не отдала показания вентилятора" : GpuMissing();
 		if (slot.Id.StartsWith("fan.", StringComparison.Ordinal)) return SensorHint("датчик пропал");
 		if (slot.Id == "ups")
-			return _r.Ups.Answered && _ups.ChargeUnavailable
-				? "агент отвечает, но не отдаёт заряд батареи — похоже, это не APC PowerNet MIB"
+			return _r.Ups.Answered
+				? $"агент отвечает, {_r.Ups.StatusText}, " + MissingCharge(_r.Ups)
 				: _ups.LastError ?? "нет ответа от SNMP-агента";
 		if (slot.Id == "battery")
 			return _r.Battery is null ? "Windows не сообщает о батарее" : "Windows не знает заряд батареи";
@@ -1687,10 +1729,16 @@ private int _reloadAttempts;
 								 : ("загрузку", g.LoadCode);
 				return $"карта отвечает, но не отдала {what} (NVML, код {code.ToString(CultureInfo.InvariantCulture)})";
 			}
-			return _gpu.LastError ?? "нет драйвера NVIDIA";
+			return GpuMissing();
 		}
 		return "источник молчит";
 	}
+
+	private string GpuMissing() => _r.Gpus.Count > 0 ? "карты нет в последнем опросе NVML"
+		: _gpu?.LastError ?? "видеокарта не отвечает";
+
+	private static string MissingCharge(UpsReading ups) =>
+		ups.MissingFields.FirstOrDefault(f => f.StartsWith("заряд:", StringComparison.Ordinal)) ?? "заряд неизвестен";
 
 	/// <summary>
 	/// Why a sensor-library reading is missing. The elevation check comes first on purpose: the
@@ -1747,6 +1795,8 @@ private int _reloadAttempts;
 		_vramPool.BeginSample();
 		_gpuTempPool.BeginSample();
 		_gpuFanPool.BeginSample();
+		foreach (var existing in _order)
+			if (existing.Metric == GpuFanMetric) existing.ReadFailure = null;
 		foreach (var gpu in _r.Gpus)
 		{
 			var key = gpu.Key ?? gpu.Index.ToString(CultureInfo.InvariantCulture);
@@ -1789,7 +1839,7 @@ private int _reloadAttempts;
 				Show(temp, Whole(g.Temp), g.Temp, $"{Deg(g.Temp)}   загрузка {Pct(g.Load)}");
 			}
 
-			if (!g.FanRpm.HasValue && !g.FanDuty.HasValue) continue;
+			if (!g.FanRpm.HasValue && !g.FanDuty.HasValue && !_slots.ContainsKey("fan.gpu." + key)) continue;
 			// A driver without nvmlDeviceGetFanSpeedRPM leaves only the duty cycle, and a bare
 			// "35" next to fan icons where "1.2" means twelve hundred revolutions is a different
 			// unit with nothing to say so. The caption carries the unit in that case.
@@ -1797,6 +1847,13 @@ private int _reloadAttempts;
 			var fanLabel = GpuFanMetric.Label + suffix;
 			var fan = Pooled(Migrate($"fan.gpu.{old}", $"fan.gpu.{key}"), GpuFanMetric, _gpuFanPool, key, fanLabel);
 			if (fan is null) continue;
+			if (byDuty && fan.HasTachometer)
+			{
+				fan.ReadFailure = "пропали обороты, контроль остановки недоступен" +
+					(g.FanDuty.HasValue ? $" (задание {Pct(g.FanDuty)})" : "");
+				continue;
+			}
+			if (!byDuty) fan.HasTachometer = true;
 			fan.DisplayUnit = byDuty ? "%" : null;
 			var speed = g.FanRpm ?? g.FanDuty;
 			// A duty cycle is not proof of rotation: the driver reports what it asked for, and a
@@ -1885,7 +1942,7 @@ private int _reloadAttempts;
 			var slot = Pooled($"disk.{key}", DiskMetric, _diskPool, key, d.Name);
 			if (slot is null) continue;
 			slot.DiskSuffix = disks.Count(other => string.Equals(other.Name, d.Name, StringComparison.OrdinalIgnoreCase)) > 1
-				? $" · диск №{Array.IndexOf(DiskGuids, slot.Guid) + 1}" : null;
+				? slot.Guid == Guid.Empty ? " · без значка" : $" · диск №{Array.IndexOf(DiskGuids, slot.Guid) + 1}" : null;
 
 			// The drive's own limits replace the built-in 60/70 when it reports a sane pair: an
 			// NVMe drive under load runs at 60-70 by design, and its own WCTEMP/CCTEMP knows that.
@@ -1898,18 +1955,27 @@ private int _reloadAttempts;
 
 			// A disk that is wearing out matters more than a disk that is warm — the same
 			// argument that already puts a failing RAID disk straight into the red.
-			Record(slot, d.Temp, d.Worn ? NeverAlerts : d.Temp, unit: "°C", stamp: _r.DisksAt);
+			Record(slot, d.Temp, d.Temp, unit: "°C", stamp: _r.DisksAt);
+			var identified = !key.Contains("@unknown#", StringComparison.Ordinal);
+			if (d.WearPercent.HasValue || !identified)
+				slot.WearAlarmAt = d.WearPercent >= 95 ? slot.MeasuredAt : null;
+			if (d.SparePercent >= 0 || !identified)
+				slot.SpareAlarmAt = d.SparePercent is >= 0 and < 10 ? slot.MeasuredAt : null;
+			var worn = slot.WearAlarmAt.HasValue || slot.SpareAlarmAt.HasValue;
+			if (worn) slot.Severity = NeverAlerts;
 			if (!changed && slot.LastText is not null) continue;
 			var wear = d.WearPercent.HasValue
-				? $"   износ {d.WearPercent.Value.ToString("0", CultureInfo.InvariantCulture)}%" : "";
-			var spare = d.SparePercent.HasValue
-				? $"   резерв {d.SparePercent.Value.ToString("0", CultureInfo.InvariantCulture)}%" : "";
+				? $"   износ {d.WearPercent.Value.ToString("0", CultureInfo.InvariantCulture)}%"
+				: slot.WearAlarmAt is { } w ? $"   износ ≥95% по данным {w:dd.MM.yyyy HH:mm}" : "";
+			var spare = d.SparePercent >= 0
+				? $"   резерв {d.SparePercent.Value.ToString("0", CultureInfo.InvariantCulture)}%"
+				: slot.SpareAlarmAt is { } s ? $"   резерв <10% по данным {s:dd.MM.yyyy HH:mm}" : "";
 			var limits = d.Limits is { } own
 				? $"   порог накопителя {own.Warn.ToString("0", CultureInfo.InvariantCulture)}/" +
 				  $"{own.Crit.ToString("0", CultureInfo.InvariantCulture)} °C"
 				: "";
-			Show(slot, Whole(d.Temp), d.Worn ? NeverAlerts : d.Temp,
-				$"{Deg(d.Temp)}{wear}{spare}{(d.Worn ? "   РЕСУРС ИСЧЕРПАН" : "")}{limits}");
+			Show(slot, Whole(d.Temp), slot.Severity,
+				$"{Deg(d.Temp)}{wear}{spare}{(worn ? "   РЕСУРС ИСЧЕРПАН" : "")}{limits}");
 		}
 		_shownDisks = version;
 	}
@@ -1955,7 +2021,7 @@ private int _reloadAttempts;
 		{
 			var d = disks[i];
 			var key = d.SourceKey;
-			var label = string.IsNullOrEmpty(d.Serial) ? d.Name : $"{d.Name} {d.Serial}";
+			var label = string.IsNullOrWhiteSpace(d.Serial) ? $"{d.Name} · порт {d.Port}" : $"{d.Name} {d.Serial}";
 			var slot = Pooled($"disk.raid.{key}", RaidMetric, _raidPool, key, label);
 			if (slot is null) continue;
 
@@ -1970,7 +2036,8 @@ private int _reloadAttempts;
 			Record(slot, d.Temp, severity, unit: "°C", stamp: _r.RaidAt);
 			if (!changed && slot.LastText is not null) continue;
 			var health = string.IsNullOrEmpty(d.Health) ? "" : failing ? $"   ЗДОРОВЬЕ: {d.Health}" : "   здоровье в норме";
-			var noTemp = d.Asleep ? "   спит (standby), здоровье — из последнего ответа"
+			if (d.PreviousHealth && d.HealthAt is { } at) health += $" (данные {at:dd.MM.yyyy HH:mm})";
+			var noTemp = d.Asleep ? "   спит (standby)"
 					   : d.Temp.HasValue ? ""
 					   : "   температуры нет (прошивка её не отдаёт)";
 			Show(slot, Whole(d.Temp), severity, $"{Deg(d.Temp)}{health}{noTemp}");
@@ -2077,7 +2144,7 @@ private int _reloadAttempts;
 			// keeps its own colour instead of being coloured by a number that was invented. The
 			// tooltip says so, and Net.Bandwidth in the settings is how to give it a figure.
 			var known = n.LinkMb > 0;
-			var utilisation = known ? 100 * Math.Max(receive, send) / n.LinkMb : 0;
+			double? utilisation = known ? 100 * Math.Max(receive, send) / n.LinkMb : null;
 			var mbit = total * 8;
 			// Gigabits past ten thousand megabits: five digits do not fit a 16-pixel plate in any
 			// font, and a 10GbE link reaches them. The unit moves into the caption, the way free
@@ -2086,7 +2153,7 @@ private int _reloadAttempts;
 			slot.DisplayUnit = inGbit ? "Гбит/с" : null;
 			Record(slot, mbit, utilisation, unit: "Мбит/с", stamp: _r.IoAt);
 			var of = known
-				? $"   {utilisation.ToString("0", CultureInfo.InvariantCulture)}% от " +
+				? $"   {utilisation.Value.ToString("0", CultureInfo.InvariantCulture)}% от " +
 				  $"{(n.LinkMb * 8).ToString("0", CultureInfo.InvariantCulture)} Мбит/с"
 				: "   скорость линка неизвестна";
 			// The units line is the tail: a tooltip is cut at 127 characters, an adapter
@@ -2094,8 +2161,8 @@ private int _reloadAttempts;
 			Show(slot,
 				inGbit ? Format.PerThousand(mbit) : MbitWhole(total),
 				utilisation,
-				$"↓ {Mbit(n.InMb)} / ↑ {Mbit(n.OutMb)} Мбит/с",
-				$"\n{Mb2(n.InMb)} / {Mb2(n.OutMb)} МБ/с{of}");
+				$"↓ {Mbit(n.InMb)} / ↑ {Mbit(n.OutMb)} Мбит/с{of}",
+				$"\n{Mb2(n.InMb)} / {Mb2(n.OutMb)} МБ/с");
 		}
 	}
 
@@ -2158,9 +2225,13 @@ private int _reloadAttempts;
 	{
 		_freePool.BeginSample();
 		if (!Fresh(_r.SpaceAt, SpaceEveryMs)) return;
-		foreach (var volume in _r.Space) _freePool.Remember(volume.Name);
+		var volumes = _r.Space;
+		foreach (var volume in volumes) _freePool.Remember(volume.Name);
+		if (volumes.Count > _freePool.Size - _freePool.Used)
+			foreach (var volume in volumes)
+				if (_config.Get("free." + volume.Name).Required == true) _freePool.For(volume.Name);
 		var ci = CultureInfo.InvariantCulture;
-		foreach (var s in _r.Space)
+		foreach (var s in volumes)
 		{
 			var slot = Pooled($"free.{s.Name}", FreeMetric, _freePool, s.Name, $"Свободно {s.Name}");
 			if (slot is null) continue;
@@ -2182,18 +2253,22 @@ private int _reloadAttempts;
 			var inTb = s.FreeGb >= 1000;
 			slot.DisplayUnit = inTb ? "ТБ" : null;
 			var why = byGb > usedPercent ? "   порог по остатку в ГБ" : "";
-			Show(slot, inTb ? (s.FreeGb / 1024).ToString("0.0", ci) : Whole(s.FreeGb),
-				severity,
-				$"{s.FreeGb.ToString("0.0", ci)} ГБ свободно из {s.TotalGb.ToString("0.0", ci)}   " +
-				$"занято {Pct(usedPercent)}{why}");
+			var small = s.FreeGb is > 0 and < 1;
+			var free = small ? (s.FreeGb * 1024 < 0.1 ? "<0,1" : (s.FreeGb * 1024).ToString("0.0", ci)) + " МБ"
+				: s.FreeGb.ToString("0.0", ci) + " ГБ";
+			Show(slot, inTb ? (s.FreeGb / 1024).ToString("0.0", ci) : small ? "<1" : Whole(s.FreeGb),
+				severity, $"{free} свободно из {s.TotalGb.ToString("0.0", ci)} ГБ   " +
+				$"занято {Pct(usedPercent)}{why}", level: CombinedLevel(slot, usedPercent, slot.GbLevel));
 		}
 	}
 
-	/// <summary>
-	/// The gigabytes-left condition expressed on the same "percent used" scale the plate is
-	/// coloured by, so the two conditions can simply be compared. Zero when it is not configured.
-	/// With a margin of its own once it has fired — see <see cref="Steps"/>.
-	/// </summary>
+	// Each independent condition must release against its own previous level.
+	private int CombinedLevel(IconSlot slot, double percent, int extra)
+	{
+		slot.PercentLevel = Alarm.LevelOf(slot.PercentLevel, percent, WarnOf(slot), CritOf(slot), AlertsOn(slot));
+		return Math.Max(slot.PercentLevel, extra);
+	}
+
 	private double GigabyteSeverity(IconSlot slot, double freeGb)
 	{
 		slot.GbLevel = (int)Steps.Gigabytes(freeGb, slot.Settings.WarnGb, slot.Settings.CritGb,
@@ -2227,13 +2302,8 @@ private int _reloadAttempts;
 		string power = null;
 		if (ups.OnBattery.HasValue && ups.OnBattery != _lastOnBattery)
 		{
-			var left = ups.RunTimeMin.HasValue
-				? $", ещё {ups.RunTimeMin.Value.ToString("0", CultureInfo.InvariantCulture)} мин"
-				: "";
-			// The first answer counts too: _lastOnBattery being empty used to swallow it, so a UPS
-			// already running on battery when the program started said nothing.
 			power = ups.OnBattery.Value
-				? $"ИБП {(_lastOnBattery.HasValue ? "перешёл на батарею" : "работает от батареи")}. Заряд {Pct(ups.Charge)}{left}."
+				? $"ИБП {(_lastOnBattery.HasValue ? "перешёл на батарею" : "работает от батареи")}."
 				: _lastOnBattery.HasValue ? "Питание от сети восстановлено." : null;
 		}
 		if (ups.OnBattery.HasValue) _lastOnBattery = ups.OnBattery;
@@ -2275,16 +2345,29 @@ private int _reloadAttempts;
 		if (version == _shownUps && slot.LastText is not null && slot.UpsEvent is null) return;
 		_shownUps = version;
 
-		var minutes = ups.RunTimeMin.HasValue
-			? $"   ещё {ups.RunTimeMin.Value.ToString("0", CultureInfo.InvariantCulture)} мин"
-			: "";
+		var minutes = "";
+		if (ups.RunTimeMin is double remaining)
+		{
+			var seconds = (int)Math.Floor(remaining * 60);
+			minutes = $"   ещё {seconds / 60} мин {seconds % 60:00} с";
+			if (_shortRuntime) minutes += remaining < Steps.RuntimeLimit
+				? " (запас меньше 5 мин)" : $" (тревога до {Steps.RuntimeRelease} мин)";
+		}
+		else if (_shortRuntime) minutes = "   запас неизвестен, восстановление не подтверждено";
+		var status = ups.StatusText;
+		if (ups.OnBattery is null && _lastOnBattery == true) status += " (возврат сети не подтверждён)";
 		var load = ups.Load.HasValue ? $"   нагрузка {Pct(ups.Load)}" : "";
 		var replace = ups.NeedsNewBattery == true ? "   ТРЕБУЕТ ЗАМЕНЫ БАТАРЕИ" : "";
 		if (ups.NeedsNewBattery is null)
 			replace += UnknownUpsCondition("замена батареи", _lastReplace, _lastReplaceAt);
 		if (ups.Bypass is null)
 			replace += UnknownUpsCondition("байпас", _lastBypass, _lastBypassAt);
-		Show(slot, Whole(ups.Charge), severity, $"{Pct(ups.Charge)} {ups.StatusText}{minutes}{load}{replace}");
+		var charge = ups.Charge.HasValue ? Pct(ups.Charge) : MissingCharge(ups);
+		if (slot.UpsEvent is not null) slot.UpsEvent += $" {charge}{minutes}{load}";
+		var extra = _lastOnBattery == true || _shortRuntime ? Alarm.Critical
+			: ups.Degraded || _lastBypass == true || _lastReplace == true ? Alarm.Warning : Alarm.Normal;
+		Show(slot, Whole(ups.Charge), severity, $"{charge} {status}{minutes}{load}{replace}",
+			level: CombinedLevel(slot, 100 - (ups.Charge ?? 100), extra));
 		if (slot.UpsEvent is not null) Notify(slot, null, slot.UpsCritical, kind: "ups-state");
 	}
 
@@ -2302,8 +2385,8 @@ private int _reloadAttempts;
 	private double? UpsSeverity(IconSlot slot, UpsReading ups)
 	{
 		if (!ups.Answered) return null;
-		_shortRuntime = Steps.ShortRuntime(ups.RunTimeMin, _shortRuntime ? Alarm.Critical : Alarm.Normal);
-		if (ups.OnBattery == true) return 100;
+		if (ups.RunTimeMin.HasValue) _shortRuntime = Steps.ShortRuntime(ups.RunTimeMin, _shortRuntime ? Alarm.Critical : Alarm.Normal);
+		if ((ups.OnBattery ?? _lastOnBattery) == true) return 100;
 		// Under five minutes of runtime counts here too. It used to be applied only after this
 		// early return, so a UPS reporting three minutes left and no charge gauge was "unknown".
 		var runningOut = _shortRuntime;
@@ -2365,7 +2448,7 @@ private int _reloadAttempts;
 		// Severity 0, not null: null is the code for "this source is dead" and would paint the
 		// plate grey for ever. Uptime is never alarming, it just has nothing to warn about.
 		// Whole() rounds away from zero; Math.Round in front of it rounded the days half to even.
-		Show(slot, Whole(hours < 99 ? hours : hours / 24), 0,
+		Show(slot, hours < 99 ? Whole(hours) : hours / 24 >= 999.5 ? "999+" : Whole(hours / 24) + "д", 0,
 			detail + (hours >= 99 ? " (на значке — сутки)" : ""));
 	}
 
@@ -2381,6 +2464,9 @@ private int _reloadAttempts;
 		IconSlot worst = null;
 		double top = double.MinValue;
 		var scored = 0;
+		var alarms = 0;
+		var uncertain = false;
+		slot.Waiting = false;
 		_requiredMissing = 0;
 		foreach (var (id, settings) in _config.Icons)
 			if (Awaited(id, settings) && !AwaitingReader(id)) _requiredMissing++;
@@ -2392,19 +2478,24 @@ private int _reloadAttempts;
 			// came back this tick was skipped and the summary could say "тревог нет" about it.
 			if (candidate.SeenTick != _tick)
 			{
-				// Only sources the user called expected count as a gap worth reporting; every
-				// machine is missing some technology, and a fresh install must not look broken.
-				// Nor one whose reader has not answered yet after the machine woke up.
-				if ((candidate.Settings.Required ?? false) && !AwaitingReader(candidate)) _requiredMissing++;
+				if (!AwaitingReader(candidate))
+				{
+					if (candidate.Settings.Required == true) _requiredMissing++;
+					continue;
+				}
+				if (candidate.Level < Alarm.Warning) continue;
+				slot.Waiting = true;
+			}
+			if (!candidate.Severity.HasValue)
+			{
+				if (candidate.Metric == NetMetric && AlertsOn(candidate)) uncertain = true;
 				continue;
 			}
-			// Severity comes from Record, not from Show, so an icon the user has hidden still
-			// counts here — the whole point is to watch everything with one slot in the tray.
-			if (!candidate.Severity.HasValue) continue;
 
 			var score = Score(candidate);
 			if (score is null) continue;
 			scored++;
+			if (candidate.Level >= Alarm.Warning) alarms++;
 			// The colour follows the worst *level*, not a second hysteresis over the score: the
 			// two disagreed, so a CPU whose own plate was still red showed up as yellow here.
 			if (candidate.Level < worstLevel || (candidate.Level == worstLevel && score <= top)) continue;
@@ -2416,14 +2507,23 @@ private int _reloadAttempts;
 		// Nothing measurable at all. Leaving the slot unmarked lets Fade() grey it with a reason,
 		// which is the honest answer: "тревог нет" over no data is the failure this program is
 		// written to avoid.
-		if (scored == 0) return;
+		if (scored == 0)
+		{
+			slot.SeenTick = -1;
+			return;
+		}
+		_worstSource = worst;
 
 		Record(slot, top, top, unit: "усл. ед.");
-		var gaps = RequiredGaps();
-		var caption = worst is null ? "" : ShortCaption(LabelOf(worst), 40);
+		var gaps = (slot.Waiting ? " · ожидание после сна" : "") +
+			(alarms > 1 ? $" · ещё тревог: {alarms - 1}" : "") + RequiredGaps();
+		if (worst?.Metric == UpsMetric && (_lastOnBattery == true && _r.Ups.OnBattery is null ||
+			_shortRuntime && !_r.Ups.RunTimeMin.HasValue)) gaps += " · ИБП: неполный ответ";
+		if (uncertain) gaps += " · полоса неизвестна";
+		var caption = worst is null ? "" : ShortCaption(LabelOf(worst), Math.Max(10, 64 - gaps.Length));
 		if (worst is null || (worstLevel == Alarm.Normal && top < Scale.Yellow))
 		{
-			Show(slot, _requiredMissing > 0 ? "?" : "ок", 0,
+			Show(slot, _requiredMissing > 0 || uncertain ? "?" : "ок", top,
 				(worst is null ? "тревог нет" : $"худшее — {caption}, {Whole(top)} усл. ед.") + gaps,
 				level: worstLevel);
 			return;
@@ -2453,6 +2553,7 @@ private int _reloadAttempts;
 	}
 
 	private int _requiredMissing;
+	private IconSlot _worstSource;
 	private string RequiredGaps() => _requiredMissing == 0 ? "" : $"   нет данных: {_requiredMissing}";
 
 	// ---- slots ----
@@ -2488,19 +2589,20 @@ private int _reloadAttempts;
 			// has to change it (free space in TB, a GPU fan reporting only a duty cycle, the
 			// network in gigabits) and the ordinal when a second card appears. An icon created
 			// before the change kept the old unit in its label for ever.
+			if (known.Guid == Guid.Empty) known.Guid = pool.For(key) ?? Guid.Empty;
 			if (label is not null) known.DefaultLabel = label;
 			return known;
 		}
 
 		var guid = pool.For(key);
-		if (guid is null) return null;   // more sources than prepared slots — reported in the menu
+		if (guid is null && _config.Get(id).Required != true) return null;
 
 		var slot = new IconSlot
 		{
 			Id = id,
 			Metric = metric,
 			DefaultLabel = label ?? metric.Label,
-			Guid = guid.Value,
+			Guid = guid ?? Guid.Empty,
 			Pool = pool,
 			PoolKey = key,
 			Settings = _config.Get(id),
@@ -2613,7 +2715,7 @@ private int _reloadAttempts;
 		if (!value.HasValue && !severity.HasValue) return;
 		slot.SeenTick = _tick;
 		slot.SeenAtMs = NowMs;
-		slot.Severity = severity ?? value;
+		slot.Severity = slot.Metric == NetMetric ? severity : severity ?? value;
 if (unit is not null && slot.LastUnit != unit)
 		{
 			slot.LastUnit = unit;
@@ -2675,10 +2777,17 @@ if (unit is not null && slot.LastUnit != unit)
 
 private string Tooltip(IconSlot slot)
 	{
-		if (slot.Id == "worst") return $"{slot.LastDetail}{slot.DetailTail}";
+		if (slot.Id == "worst")
+		{
+			var prefix = slot.Settings.Label is { } label
+				? ShortCaption(label, Math.Clamp(124 - slot.LastDetail.Length, 2, 32)) + " · " : "";
+			return prefix + slot.LastDetail + slot.DetailTail;
+		}
 		var unit = slot.DisplayUnit is null ? "" : $" ({slot.DisplayUnit})";
 		var caption = ShortCaption(LabelOf(slot, withUnit: false), 42 - unit.Length) + unit;
-		return $"{caption}   {slot.LastDetail}{(slot.Dead ? "" : slot.StatsText)}{slot.DetailTail}";
+		var numbers = slot.LastDetail + slot.DetailTail;
+		if (numbers.Length > 82) caption = ShortCaption(caption, Math.Max(8, 124 - numbers.Length));
+		return $"{caption}   {numbers}{(slot.Dead ? "" : slot.StatsText)}";
 	}
 
 	/// <summary>Sends the slot's current state to its tray icon, creating the icon if needed.</summary>
@@ -2686,10 +2795,12 @@ private string Tooltip(IconSlot slot)
 	{
 		// One level, for the plate, the journal, the notification and the summary icon alike.
 		forced ??= severity.HasValue ? slot.AggregateLevel : null;
-		var level = forced ?? Alarm.LevelOf(slot.Level, severity, WarnOf(slot), CritOf(slot), AlertsOn(slot));
+		var unknown = slot.Metric == NetMetric && text is not null && severity is null;
+		var level = unknown ? Alarm.Unknown :
+			forced ?? Alarm.LevelOf(slot.BeforeGap ?? slot.Level, severity, WarnOf(slot), CritOf(slot), AlertsOn(slot));
 		if (forced.HasValue && !AlertsOn(slot)) level = Alarm.Normal;
 		NoteLevelChange(slot, level);
-		if (_dry || !slot.Settings.Enabled) return;
+		if (_dry || !slot.Settings.Enabled || slot.Guid == Guid.Empty) return;
 
 		var tooltip = Tooltip(slot);
 		if (slot.Icon is null)
@@ -2713,8 +2824,17 @@ private string Tooltip(IconSlot slot)
 	private void NoteLevelChange(IconSlot slot, int level)
 	{
 		if (level == slot.Level) return;
-		var was = slot.Level;
+		var was = slot.BeforeGap ?? slot.Level;
 		slot.Level = level;
+		if (level == Alarm.Unknown) { slot.BeforeGap = was; return; }
+		if (slot.BeforeGap == Alarm.Critical && level == Alarm.Critical) slot.ResumedCriticalTick = _tick;
+		slot.BeforeGap = null;
+		if (was == level) return;
+		if (was == Alarm.Dead && slot.NeverAnswered)
+		{
+			slot.NeverAnswered = false;
+			was = Alarm.Unknown;
+		}
 		if (was == Alarm.Unknown && level <= Alarm.Normal) return;   // nothing happened yet
 
 		var line = $"{DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}  {LabelOf(slot)}: " +
@@ -2730,6 +2850,7 @@ private string Tooltip(IconSlot slot)
 		}
 		if (_dry) return;
 
+		var name = ShortCaption(LabelOf(slot), 54).TrimEnd(':');
 		// Losing a source the user marked as expected is an event in its own right: a grey plate
 		// is easy to miss, and one summary icon can look perfectly healthy while the thing it was
 		// summarising has stopped answering. Marking it required is the consent to hear about it:
@@ -2738,13 +2859,13 @@ private string Tooltip(IconSlot slot)
 		// to say nothing at all, against the hint of the very menu item that marks it.
 		if (level == Alarm.Dead && was >= Alarm.Normal && required)
 		{
-			Notify(slot, $"{LabelOf(slot)}: данные пропали — {slot.LastDetail}", critical: false, asked: true, kind: "source-lost");
+			Notify(slot, $"{name}: данные пропали — {slot.LastDetail}", critical: false, asked: true, kind: "source-lost");
 			return;
 		}
 		if (level == Alarm.Dead) return;
 		if (was == Alarm.Dead && level >= Alarm.Normal && required)
 		{
-			Notify(slot, $"{LabelOf(slot)}: данные снова есть ({Alarm.Name(level)}) — {slot.LastDetail}",
+			Notify(slot, $"{name}: данные снова есть ({Alarm.Name(level)}) — {slot.LastDetail}",
 				critical: level == Alarm.Critical, asked: true, kind: "source-returned");
 			return;
 		}
@@ -2753,8 +2874,14 @@ private string Tooltip(IconSlot slot)
 		// The old guard dropped every transition out of -1, which meant a RAID array already
 		// failing when the program started, a volume already full, or a source that came back
 		// straight into the red said nothing at all.
-		if (slot.Id == "worst" || level != Alarm.Critical || was == Alarm.Critical) return;
-		Notify(slot, $"{LabelOf(slot)}: {slot.LastDetail}", critical: true);
+		if (level != Alarm.Critical || was == Alarm.Critical) return;
+		if (slot.Id == "worst" && _worstSource is { } source)
+		{
+			if (source.NotifiedTick == _tick || source.ResumedCriticalTick == _tick) return;
+			Notify(slot, $"{name} — {ShortCaption(LabelOf(source), 48).TrimEnd(':')}: {source.LastDetail}", critical: true);
+			return;
+		}
+		Notify(slot, $"{name}: {slot.LastDetail}", critical: true);
 	}
 
 	/// <summary>
@@ -2768,7 +2895,8 @@ private string Tooltip(IconSlot slot)
 	{
 		if (slot.UpsEvent is { } upsEvent)
 		{
-			what = what is null ? upsEvent : upsEvent + " " + what;
+			what = (slot.Settings.Label is { } label ? ShortCaption(label, 36) + " · " : "") +
+				(kind == "source-returned" ? "Данные снова есть. " : "") + upsEvent;
 			critical |= slot.UpsCritical;
 			slot.UpsEvent = null;
 		}
@@ -2776,8 +2904,9 @@ private string Tooltip(IconSlot slot)
 		if (!asked && !(slot.Settings.NotifyOnCritical ?? slot.Metric.NotifyByDefault)) return;
 		if (slot.NotifiedTick == _tick) return;
 		slot.NotifiedTick = _tick;
-		if (NotificationSink is not null) { NotificationSink(what, critical); return; }
-		Balloon("TrayMon", what, warning: critical);
+		var message = ShortCaption(what, 255);
+		if (NotificationSink is not null) { NotificationSink(message, critical); return; }
+		Balloon("TrayMon", message, warning: critical);
 		// And into the Application log, where a server's existing monitoring will find it: a
 		// balloon needs somebody in front of the screen, and these are exactly the events for
 		// which there is nobody.
@@ -2860,7 +2989,10 @@ private string Tooltip(IconSlot slot)
 	}
 
 	/// <summary>The CSV header, and the contract with whoever reads the file back.</summary>
-	private const string LogHeader = "time;id;value;unit;severity;status;measured_at";
+	private const string LogHeader = "time;id;value;unit;severity;status;measured_at;level";
+
+	private string LogPath => Path.Combine(AppContext.BaseDirectory,
+		string.IsNullOrWhiteSpace(_config.Log.Path) ? "TrayMon.csv" : _config.Log.Path);
 
 	/// <summary>
 	/// Optional CSV trail. Off by default and never faster than every 30 s — at tick rate this
@@ -2884,11 +3016,7 @@ private string Tooltip(IconSlot slot)
 
 		// Freeze the destination before handing the sample to the writer. Configuration can
 		// change while a network share is still processing the previous batch.
-		var configured = _config.Log.Path;
-		var path = string.IsNullOrWhiteSpace(configured)
-			? Path.Combine(AppContext.BaseDirectory, "TrayMon.csv")
-			: Path.Combine(AppContext.BaseDirectory, configured);
-		EnqueueLog(new LogBatch(path, _config.Log.MaxMb * 1024L * 1024, lines));
+		EnqueueLog(new LogBatch(LogPath, _config.Log.MaxMb * 1024L * 1024, lines));
 	}
 
 	internal string CsvRows(DateTimeOffset when)
@@ -2914,7 +3042,7 @@ private string Tooltip(IconSlot slot)
 			// status column can find. "stale" is a slot waiting for its reader after a sleep.
 			if (!slot.Severity.HasValue && !slot.LastValue.HasValue && !(slot.Dead && slot.MeasuredAt != default))
 				continue;
-			var status = slot.Dead ? "dead" : slot.SeenTick == _tick ? "ok" : "stale";
+			var status = slot.Dead ? "dead" : slot.SeenTick == _tick && !slot.Waiting ? "ok" : "stale";
 			var id = slot.Metric == GpuFanMetric && slot.LastUnit == "%" ? "duty." + slot.Id : slot.Id;
 			lines.Append(stamp).Append(';').Append(Csv.Field(id)).Append(';')
 				 .Append(slot.LastValue.HasValue ? slot.LastValue.Value.ToString("0.###", ci) : "").Append(';')
@@ -2922,6 +3050,7 @@ private string Tooltip(IconSlot slot)
 				 .Append(slot.Severity.HasValue ? slot.Severity.Value.ToString("0.0", ci) : "").Append(';')
 				 .Append(status).Append(';')
 				 .Append(slot.MeasuredAt == default ? "" : slot.MeasuredAt.ToString("yyyy-MM-dd HH:mm:sszzz", ci))
+				 .Append(';').Append(slot.Level.ToString(ci))
 				 .Append('\n');
 		}
 		return lines.ToString();
@@ -2969,7 +3098,9 @@ private string Tooltip(IconSlot slot)
 					using (var reader = new StreamReader(batch.Path)) header = reader.ReadLine();
 					if (header != LogHeader)
 					{
-						File.Move(batch.Path, batch.Path + ".old", overwrite: true);
+						var backup = batch.Path + ".old";
+						for (var i = 1; File.Exists(backup); i++) backup = batch.Path + ".old." + i;
+						File.Move(batch.Path, backup);
 						length = 0;
 					}
 				}
@@ -2985,7 +3116,11 @@ private string Tooltip(IconSlot slot)
 				if (Encoding.UTF8.GetByteCount(payload) > batch.Limit)
 					throw new IOException("партия больше лимита CSV");
 				File.AppendAllText(batch.Path, payload);
-				lock (_logQueue) _logSucceededAt = DateTimeOffset.Now;
+				lock (_logQueue)
+				{
+					_logSucceededAt = DateTimeOffset.Now;
+					_logSucceededPath = batch.Path;
+				}
 			}
 			catch (Exception ex)
 			{
@@ -3072,15 +3207,24 @@ private string Tooltip(IconSlot slot)
 	// when it fails. A reader that throws used to leave the previous numbers in place with nothing
 	// to say how old they were, which is the one failure this program is written to avoid.
 
+	private long _slowSuccess, _topIoSuccess, _disksSuccess, _spaceSuccess, _raidSuccess, _upsSuccess;
+
+	private void FinishRead(ref long attempted, ref long succeeded, bool answered)
+	{
+		var now = NowMs;
+		if (answered) Volatile.Write(ref succeeded, now);
+		Volatile.Write(ref attempted, now);
+	}
+
 	private void RefreshSlow()
 	{
 		if (Interlocked.Exchange(ref _slowRefreshRunning, 1) == 1) return;
 		try
 		{
 			_r.Slow = _lhm.ReadSlow();
-			Volatile.Write(ref _r.SlowAt, Environment.TickCount64);
+			FinishRead(ref _r.SlowAt, ref _slowSuccess, _r.Slow.CpuTemp.HasValue || _r.Slow.Fans.Count > 0);
 		}
-		catch (Exception ex) { _r.Slow = SlowReading.Empty; Trouble(ex); }
+		catch (Exception ex) { _r.Slow = SlowReading.Empty; Volatile.Write(ref _r.SlowAt, NowMs); Trouble(ex); }
 		finally { Volatile.Write(ref _slowRefreshRunning, 0); }
 	}
 
@@ -3090,12 +3234,13 @@ private string Tooltip(IconSlot slot)
 		try
 		{
 			_r.Disks = Program.DiskTemps(_disk, _lhm);
-			Volatile.Write(ref _r.DisksAt, Environment.TickCount64);
+			FinishRead(ref _r.DisksAt, ref _disksSuccess, _r.Disks.Count > 0);
 			Interlocked.Increment(ref _disksVersion);
 		}
 		catch (Exception ex)
 		{
 			_r.Disks = new List<DiskReading>();
+			Volatile.Write(ref _r.DisksAt, NowMs);
 			Interlocked.Increment(ref _disksVersion);
 			Trouble(ex);
 		}
@@ -3111,9 +3256,9 @@ private string Tooltip(IconSlot slot)
 			// ticks, when a tick is longer: with TickMs above 24 s every sample used to be a
 			// baseline, and the process line was never shown at all.
 			_r.TopIo = _perf.TopIoProcesses(3, 2 * Math.Max(TopIoEveryMs, Interval));
-			Volatile.Write(ref _r.TopIoAt, Environment.TickCount64);
+			FinishRead(ref _r.TopIoAt, ref _topIoSuccess, _r.TopIo.Count > 0);
 		}
-		catch (Exception ex) { _r.TopIo = new List<(string, double)>(); Trouble(ex); }
+		catch (Exception ex) { _r.TopIo = new List<(string, double)>(); Volatile.Write(ref _r.TopIoAt, NowMs); Trouble(ex); }
 		finally { Volatile.Write(ref _topIoRefreshRunning, 0); }
 	}
 
@@ -3123,9 +3268,9 @@ private string Tooltip(IconSlot slot)
 		try
 		{
 			_r.Space = SpaceSensor.ReadLocal();
-			Volatile.Write(ref _r.SpaceAt, Environment.TickCount64);
+			FinishRead(ref _r.SpaceAt, ref _spaceSuccess, _r.Space.Count > 0);
 		}
-		catch (Exception ex) { _r.Space = new List<(string, double, double)>(); Trouble(ex); }
+		catch (Exception ex) { _r.Space = new List<(string, double, double)>(); Volatile.Write(ref _r.SpaceAt, NowMs); Trouble(ex); }
 		finally { Volatile.Write(ref _spaceRefreshRunning, 0); }
 	}
 
@@ -3138,7 +3283,7 @@ private string Tooltip(IconSlot slot)
 		{
 			if (Interlocked.Exchange(ref _manualRaid, 0) != 0) _hdd.Rediscover();
 			_r.RaidDisks = _hdd.ReadAll();
-			Volatile.Write(ref _r.RaidAt, Environment.TickCount64);
+			FinishRead(ref _r.RaidAt, ref _raidSuccess, _r.RaidDisks.Count > 0 || _hdd.AsleepUnseen > 0);
 			Interlocked.Increment(ref _raidVersion);
 			// A disk asleep since the start has no name yet, but it did answer: backing off would
 			// only delay the first poll that finds it awake.
@@ -3147,6 +3292,7 @@ private string Tooltip(IconSlot slot)
 		catch (Exception ex)
 		{
 			_r.RaidDisks = new List<RaidDisk>();
+			Volatile.Write(ref _r.RaidAt, NowMs);
 			Interlocked.Increment(ref _raidVersion);
 			Trouble(ex);
 		}
@@ -3164,13 +3310,14 @@ private string Tooltip(IconSlot slot)
 		{
 			if (Interlocked.Exchange(ref _manualUps, 0) != 0) _ups.Rediscover();
 			_ups.Read(_r);
-			Volatile.Write(ref _r.UpsAt, Environment.TickCount64);
+			FinishRead(ref _r.UpsAt, ref _upsSuccess, _r.Ups.Answered);
 			Interlocked.Increment(ref _upsVersion);
 			Backoff(ref _upsFailures, ref _upsRetryAt, _r.Ups.Answered);
 		}
 		catch (Exception ex)
 		{
 			_r.Ups = UpsReading.Silent;
+			Volatile.Write(ref _r.UpsAt, NowMs);
 			Interlocked.Increment(ref _upsVersion);
 			Trouble(ex);
 		}
@@ -3364,7 +3511,7 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 
 		_menu.Items.Add(VisibilityMenu());
 		_menu.Items.Add("Сводка…", null, (_, _) => ShowSummary());
-		_menu.Items.Add("Опросить датчики сейчас", null, (_, _) => PollNow());
+		_menu.Items.Add("Опросить фоновые датчики сейчас", null, (_, _) => PollNow());
 		_menu.Items.Add(new ToolStripSeparator());
 		_menu.Items.Add(ProgramMenu());
 		_menu.Items.Add(new ToolStripSeparator());
@@ -3392,27 +3539,40 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 		// thresholds typed here were saved and then had no effect at all.
 		if (!clicked.Metric.StallAlarm && clicked.Metric.Warn < NeverAlerts && !ReferenceEquals(clicked.Metric, WorstMetric))
 			menu.DropDownItems.Add("Пороги…", null, (_, _) => EditThresholds(clicked));
+		if (clicked.Metric == DiskMetric)
+		{
+			var source = clicked.OwnLimits.HasValue ? "Использовать пороги накопителя" : "Вернуть встроенные пороги";
+			var automatic = new ToolStripMenuItem($"{source} ({DefaultWarn(clicked)}/{DefaultCrit(clicked)} °C)")
+			{
+				Checked = clicked.Settings.Warn is null && clicked.Settings.Crit is null,
+			};
+			automatic.Click += (_, _) => RestoreLimits(clicked);
+			menu.DropDownItems.Add(automatic);
+		}
 		if (clicked.Id.StartsWith("free.", StringComparison.Ordinal))
 			menu.DropDownItems.Add("Порог по остатку в ГБ…", null, (_, _) => EditGbThresholds(clicked));
 		if (clicked.Metric.StallAlarm) menu.DropDownItems.Add(StallMenu(clicked));
 		if (clicked.Metric.Warn < NeverAlerts && !clicked.Metric.StallAlarm)
 		{
-			var alerts = new ToolStripMenuItem("Подсвечивать при перегрузке")
+			var alerts = new ToolStripMenuItem("Пороговые тревоги")
 			{
-				Checked = AlertsOn(clicked),
+				Checked = clicked.Settings.Alerts != false,
 				CheckOnClick = true,
-				ToolTipText = ThresholdHint(clicked),
+				ToolTipText = ThresholdHint(clicked) +
+					"\nОтключение убирает цвет тревоги, пороговые уведомления и вклад в сводный значок. " +
+					"Потеря обязательных данных и события ИБП учитываются отдельно.",
 			};
 			alerts.Click += (_, _) => SetAlerts(clicked, alerts.Checked);
 			menu.DropDownItems.Add(alerts);
 		}
 		if (clicked.Metric.Warn < NeverAlerts)
 		{
-			var notify = new ToolStripMenuItem("Уведомлять при переходе в красный")
+			var paused = clicked.Settings.Alerts == false || clicked.Settings.Stall == "off";
+			var notify = new ToolStripMenuItem("Уведомлять при переходе в красный" + (paused ? " (порог выключен)" : ""))
 			{
 				Checked = clicked.Settings.NotifyOnCritical ?? clicked.Metric.NotifyByDefault,
 				CheckOnClick = true,
-				ToolTipText = "Всплывающее уведомление один раз на переход, а не на каждый тик" +
+				ToolTipText = (paused ? "Выбор сохранён. Пороговые уведомления приостановлены." : "Одно уведомление на переход") +
 							  (ReferenceEquals(clicked.Metric, UpsMetric)
 								  ? "; у ИБП — ещё и переход на батарею, байпас и замена батареи"
 								  : ""),
@@ -3476,43 +3636,7 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 	/// The gigabytes-left condition for a free-space icon. Percentages alone cannot express both a
 	/// 16 TB array and a 120 GB system volume: five per cent of one is 800 GB and of the other 6.
 	/// </summary>
-	private void EditGbThresholds(IconSlot slot)
-	{
-		var ci = CultureInfo.InvariantCulture;
-		var warn = Prompt("Жёлтый порог: осталось не больше, ГБ\nПусто — условие не применяется",
-			slot.Settings.WarnGb?.ToString("R", ci) ?? "");
-		if (warn is null) return;
-		var crit = Prompt("Красный порог: осталось не больше, ГБ\nПусто — условие не применяется",
-			slot.Settings.CritGb?.ToString("R", ci) ?? "");
-		if (crit is null) return;
-
-		double? w = null, c = null;
-		if (warn.Length > 0)
-		{
-			if (!double.TryParse(warn, NumberStyles.Float, ci, out var value) || !Config.Sane(value))
-			{
-				Info("Порог должен быть конечным неотрицательным числом.", MessageBoxIcon.Warning);
-				return;
-			}
-			w = value;
-		}
-		if (crit.Length > 0)
-		{
-			if (!double.TryParse(crit, NumberStyles.Float, ci, out var value) || !Config.Sane(value))
-			{
-				Info("Порог должен быть конечным неотрицательным числом.", MessageBoxIcon.Warning);
-				return;
-			}
-			c = value;
-		}
-		if (w.HasValue && c.HasValue && c >= w)
-		{
-			Info("Красный порог должен быть меньше жёлтого: это остаток места.\n\n" +
-				 "Прежние значения оставлены без изменений.", MessageBoxIcon.Warning);
-			return;
-		}
-		SetGbThresholds(slot, w, c);
-	}
+	private void EditGbThresholds(IconSlot slot) => EditThresholds(slot, gigabytes: true);
 
 	private void SetGbThresholds(IconSlot slot, double? warn, double? crit)
 	{
@@ -3520,6 +3644,7 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 		// LastSeverity already folds in the old GB thresholds. Recompute it from the cached
 		// fresh reading; pushing the old severity would keep the old colour until the next tick.
 		ShowFreeSpace();
+		ShowWorst();
 	}
 
 	/// <summary>Menu items are Components; Clear alone leaves each of them to the finaliser,
@@ -3571,7 +3696,7 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 			{
 				var label = LabelOf(slot);
 				var caption = label.Length > 60 ? label[..57] + "…" : label;
-				var item = new VisibilityItem(caption + (slot.Dead ? "  (нет данных)" : ""),
+				var item = new VisibilityItem(caption + (slot.Dead ? "  (нет данных)" : slot.Guid == Guid.Empty ? "  (без значка)" : ""),
 					() => ShowMetricSettings(slot, Cursor.Position))
 				{
 					Checked = slot.Settings.Enabled,
@@ -3616,7 +3741,7 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 	/// <summary>What the thresholds mean for this icon, in the units it is actually read in.</summary>
 	private string ThresholdHint(IconSlot slot)
 	{
-		if (!AlertsOn(slot)) return "Сейчас выключено: плашка всегда своего цвета";
+		if (slot.Settings.Alerts == false) return "Пороговые тревоги выключены";
 		var ci = CultureInfo.InvariantCulture;
 		var warn = WarnOf(slot);
 		var crit = CritOf(slot);
@@ -3635,7 +3760,7 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 				   $"красная не выше {(100 - crit).ToString("R", ci)} %" +
 				   (slot.Id == "ups"
 					   ? " и сразу при переходе ИБП на батарею"
-					   : "; при питании от сети подсветки нет");
+					   : slot.SuppressAlarm ? ". Сейчас питание от сети, тревоги по заряду приостановлены" : ". При питании от сети подсветки нет");
 		if (slot.Id.StartsWith("free.", StringComparison.Ordinal))
 			return $"Жёлтая когда занято не меньше {warn.ToString("R", ci)} %, красная не меньше {crit.ToString("R", ci)} %" +
 				   (slot.Settings.WarnGb.HasValue || slot.Settings.CritGb.HasValue
@@ -3678,8 +3803,12 @@ private void EditAppearance(IconSlot slot)
 	private void SetAlerts(IconSlot slot, bool on)
 	{
 		// Null rather than true, so an icon nobody has changed keeps no entry in the file at all.
+		if (!on && MessageBox.Show("Отключить цвет и уведомления по порогам? " +
+			(slot.Id == "worst" ? "Другие значки продолжат работать." : "Источник перестанет влиять на оценку сводки.") +
+			"\nОповещения об обязательных данных и смене состояния ИБП сохранятся.",
+			"TrayMon", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 		Persist(slot, s => s.Alerts = on ? null : false);
-		Push(slot, slot.LastText, slot.LastSeverity);
+		ApplySettings();
 	}
 
 	/// <summary>
@@ -3706,6 +3835,7 @@ private void EditAppearance(IconSlot slot)
 				Persist(slot, s => { s.Stall = choice; s.Alerts = choice == "off" ? false : null; });
 				if (ReferenceEquals(slot.Metric, FanMetric)) ShowFans();
 				else ShowGpus();
+				ShowWorst();
 			};
 			menu.DropDownItems.Add(item);
 		}
@@ -3719,76 +3849,86 @@ private void EditAppearance(IconSlot slot)
 	private void SetRequired(IconSlot slot, bool required)
 	{
 		Persist(slot, s => s.Required = required ? true : null);
+		ShowWorst();
 	}
 
-	/// <summary>
-	/// Asks for the thresholds in the unit the user reads on the icon, and stores them in the
-	/// unit severity is measured in. For the UPS those are not the same: the icon shows charge,
-	/// severity grows as the charge falls, and the dialog used to print "yellow threshold
-	/// (% charge): 50" and then store 20 as a severity when "red 20" was typed — a red plate at
-	/// 80 % charge, with the same inverted numbers landing in TrayMon.json.
-	/// </summary>
-	private void EditThresholds(IconSlot slot)
+	internal static bool ParseThreshold(string text, double maximum, out double value) =>
+		double.TryParse(text.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+		&& Config.Sane(value, maximum);
+
+	private void EditThresholds(IconSlot slot, bool gigabytes = false)
 	{
-		var ci = CultureInfo.InvariantCulture;
-		var inverted = slot.Metric.Inverted;
-		double Display(double severity) => inverted ? 100 - severity : severity;
-		double Store(double shown) => inverted ? 100 - shown : shown;
-
-		var warnBefore = WarnOf(slot);
-		var critBefore = CritOf(slot);
-		var warnText = Display(warnBefore).ToString("R", ci);
-		var critText = Display(critBefore).ToString("R", ci);
-		var warn = Prompt($"Жёлтый порог ({slot.Metric.Unit})\n{ThresholdHint(slot)}", warnText);
-		if (warn is null) return;
-		var crit = Prompt($"Красный порог ({slot.Metric.Unit})", critText);
-		if (crit is null) return;
-
-		if (!double.TryParse(warn, NumberStyles.Float, ci, out var w) ||
-			!double.TryParse(crit, NumberStyles.Float, ci, out var c) ||
-			// TryParse accepts NaN and Infinity, and overflows a long decimal to Infinity. Both
-			// compare false against everything, which switches the alarm off without saying so.
-			!double.IsFinite(w) || !double.IsFinite(c))
+		// The UPS and battery show charge, while their severity grows as charge falls.
+		bool inverted = !gigabytes && slot.Metric.Inverted;
+		double ConvertUnit(double value) => inverted ? 100 - value : value;
+		var warnBefore = gigabytes ? slot.Settings.WarnGb : WarnOf(slot);
+		var critBefore = gigabytes ? slot.Settings.CritGb : CritOf(slot);
+		string Initial(double? n) => n is double value ? ConvertUnit(value).ToString("R", CultureInfo.InvariantCulture) : "";
+		var warnText = Initial(warnBefore);
+		var critText = Initial(critBefore);
+		var lower = inverted || gigabytes;
+		var title = gigabytes ? "Остаток места, ГБ. Пустое поле отключает условие."
+			: $"Пороги ({slot.Metric.Unit}). {ThresholdHint(slot)}";
+		bool Save(TextBox yellow, TextBox red)
 		{
-			Info("Порог должен быть конечным числом; точка как разделитель дробной части.", MessageBoxIcon.Warning);
-			return;
+			bool Read(TextBox field, string original, double? previous, out double? result)
+			{
+				result = null;
+				var input = field.Text.Trim();
+				if (gigabytes && input.Length == 0) return true;
+				if (ParseThreshold(input, inverted ? 100 : 1e6, out var value))
+				{
+					result = input == original ? previous : ConvertUnit(value);
+					return true;
+				}
+				Info($"Введите число от 0 до {(inverted ? 100 : 1000000)}. Разделитель — точка или запятая.", MessageBoxIcon.Warning);
+				field.Focus();
+				field.SelectAll();
+				return false;
+			}
+			if (!Read(yellow, warnText, warnBefore, out var w) || !Read(red, critText, critBefore, out var c)) return false;
+			if (gigabytes ? c >= w : c <= w)
+			{
+				Info(lower ? "Красный порог должен быть ниже жёлтого." : "Красный порог должен быть выше жёлтого.", MessageBoxIcon.Warning);
+				red.Focus();
+				red.SelectAll();
+				return false;
+			}
+			if (w == warnBefore && c == critBefore) return true;
+			if (gigabytes) { SetGbThresholds(slot, w, c); return true; }
+			if (Config.Unreachable(slot.Id, w, c) && MessageBox.Show("Нагрузка не превышает 100 %. " +
+				"Порог выше 100 % недостижим. Сохранить его?", "TrayMon", MessageBoxButtons.YesNo,
+				MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+			{
+				(w > 100 ? yellow : red).Focus();
+				return false;
+			}
+			if (!Persist(slot, s =>
+			{
+				if (w != warnBefore) s.Warn = w;
+				if (c != critBefore) s.Crit = c;
+			}, allowTemporary: false, canApply: () =>
+			{
+				if ((w != warnBefore ? w : WarnOf(slot)) < (c != critBefore ? c : CritOf(slot))) return true;
+				Info("Пороги в файле изменились. Укажите новую пару порогов.", MessageBoxIcon.Warning);
+				return false;
+			})) return false;
+			ApplySettings();
+			return true;
 		}
+		Prompt(title, warnText, critText, Save);
+	}
 
-		// Validated before anything is changed. The pair used to be written into the live settings
-		// first and then reset to null on a bad combination — so a mistyped threshold discarded
-		// whatever had been configured before it, and the renderer ran on the broken pair until the
-		// next update.
-		double warnStore = warn == warnText ? warnBefore : Store(w);
-		double critStore = crit == critText ? critBefore : Store(c);
-		var max = inverted ? 100 : 1e6;
-		if (warnStore >= critStore || !Config.Sane(warnStore, max) || !Config.Sane(critStore, max))
-		{
-			Info(inverted
-				? "Заряд должен быть от 0 до 100 %, красный порог — ниже жёлтого.\n\n" +
-				  "Прежние пороги оставлены без изменений."
-				: "Красный порог должен быть выше жёлтого.\n\nПрежние пороги оставлены без изменений.",
-				MessageBoxIcon.Warning);
-			return;
-		}
-
-		if (warn == warnText && crit == critText) return;
-		Persist(slot, s =>
-		{
-			if (warn != warnText) s.Warn = warnStore;
-			if (crit != critText) s.Crit = critStore;
-		}, allowTemporary: false, canApply: () =>
-		{
-			if ((warn != warnText ? warnStore : WarnOf(slot)) < (crit != critText ? critStore : CritOf(slot))) return true;
-			Info("Пороги в файле изменились. Укажите новую пару порогов.", MessageBoxIcon.Warning);
-			return false;
-		});
-		Push(slot, slot.LastText, slot.LastSeverity);
+	private void RestoreLimits(IconSlot slot)
+	{
+		if (Persist(slot, s => s.Warn = s.Crit = null, allowTemporary: false)) ApplySettings();
 	}
 
 	private void Rename(IconSlot slot)
 	{
-		var name = Prompt("Подпись значка", LabelOf(slot));
-		if (name is null) return;
+		var original = slot.Settings.Label ?? slot.DefaultLabel;
+		var name = Prompt("Подпись значка", original);
+		if (name is null || name == original) return;
 		Persist(slot, s => s.Label = string.IsNullOrWhiteSpace(name) ? null : name);   // empty restores the default
 		slot.Icon?.Update(slot.LastText, slot.Level, Tooltip(slot));
 	}
@@ -3854,7 +3994,9 @@ bool CanHide()
 		Spawn(RefreshUps, Cost.Ups);
 		if (ShouldReadTopIo()) Spawn(RefreshTopIo, Cost.TopIo);
 		Spawn(RefreshSpace, Cost.Space);
-		Info("Опрос запущен. Медленные источники (SMART, RAID, ИБП) ответят в течение нескольких секунд.");
+		Info("Запрошены температура CPU, вентиляторы, диски, RAID, свободное место и ИБП. " +
+			"Процессы опрашиваются при активности видимых томов.\n\n" +
+			"Показания появятся на ближайшем тике после ответа. Загрузка CPU, RAM, GPU и сеть обновляются по расписанию.");
 	}
 
 	/// <returns>Whether autostart is enabled for this installation *after* the attempt — the menu
@@ -3900,12 +4042,25 @@ bool CanHide()
 			Info($"Не получилось: {error}", MessageBoxIcon.Warning);
 	}
 
-	private static void OpenConfigFile()
+	private bool PrepareConfigFile(out string error)
+	{
+		error = null;
+		if (File.Exists(Config.Path)) return true;
+		if (!CatchUpWithFile()) { error = "Не удалось проверить настройки на диске."; return false; }
+		return File.Exists(Config.Path) || SaveSettings(out error);
+	}
+
+	private void OpenConfigFile()
 	{
 		try
 		{
 			// The full path, not a bare name: CreateProcess searches the application folder
 			// first, and this process holds an elevated token.
+			if (!PrepareConfigFile(out var error))
+			{
+				Info("Не удалось создать файл настроек: " + error, MessageBoxIcon.Warning);
+				return;
+			}
 			var notepad = Path.Combine(Environment.SystemDirectory, "notepad.exe");
 			Process.Start(new ProcessStartInfo(notepad, $"\"{Config.Path}\"") { UseShellExecute = true });
 			// What it actually does now. The old text said the file is read only at startup, which
@@ -3945,6 +4100,11 @@ bool CanHide()
 			// so a file that had been broken for an hour looked like one that was being applied.
 			_lastTickError = "настройки не перечитаны: " + fresh.LoadError;
 			if (!silent) Info($"Файл не прочитан: {fresh.LoadError}", MessageBoxIcon.Warning);
+			return false;
+		}
+		if (!fresh.FromFile && _firstRun)
+		{
+			if (!silent) Info("Файл ещё не создан. Текущие настройки сохранены в памяти.");
 			return false;
 		}
 		Adopt(fresh);
@@ -4030,19 +4190,21 @@ bool CanHide()
 	{
 		if (_pools is null) return;
 		foreach (var pool in _pools) pool.ClearBindings();
-		foreach (var slot in _order) slot.Pool?.Remember(slot.PoolKey);
+		foreach (var slot in _order)
+			if (slot.Guid != Guid.Empty) slot.Pool?.Remember(slot.PoolKey);
 		// Remove old registrations before giving their GUIDs to a different owner.
 		foreach (var slot in _order)
 		{
-			if (slot.Pool is null || slot.Pool.Remember(slot.PoolKey) == slot.Guid) continue;
+			if (slot.Pool is null || slot.Guid == Guid.Empty || slot.Pool.Remember(slot.PoolKey) == slot.Guid) continue;
 			slot.Icon?.Dispose();
 			slot.Icon = null;
 		}
 		for (var i = _order.Count - 1; i >= 0; i--)
 		{
 			var slot = _order[i];
-			if (slot.Pool is null) continue;
+			if (slot.Pool is null || slot.Guid == Guid.Empty) continue;
 			if (slot.Pool.For(slot.PoolKey) is { } guid) slot.Guid = guid;
+			else if (_config.Get(slot.Id).Required == true) slot.Guid = Guid.Empty;
 			else
 			{
 				_slots.Remove(slot.Id);
@@ -4071,8 +4233,19 @@ bool CanHide()
 			if (!slot.Settings.Enabled && slot.Icon is not null) { slot.Icon.Dispose(); slot.Icon = null; }
 			slot.Icon?.SetPlate(PlateOf(slot));
 			slot.Icon?.SetInk(InkOf(slot));
-			Push(slot, slot.LastText, slot.LastSeverity);
+			if (slot.Id == "worst" || slot.SeenTick == _tick && (slot.Id == "ups" || slot.Metric == FreeMetric)) continue;
+			if (slot.LastSeverity.HasValue || slot.Dead || slot.LastValue.HasValue)
+				Push(slot, slot.LastText, slot.LastSeverity);
 		}
+		if (_lhm?.Available == false && _config.Icons.TryGetValue("cpu.temp", out var requested) && requested.Enabled)
+			Slot("cpu.temp", CpuTempMetric, CpuTempGuid);
+		if (_freePool is not null) ShowFreeSpace();
+		if (_ups is not null) ShowUps();
+		if (_gpuPool is not null) ShowGpus();
+		if (_fanPool is not null) ShowFans();
+		ExpectRequired();
+		ShowWorst();
+		Fade();
 	}
 
 	/// <summary>
@@ -4088,7 +4261,7 @@ bool CanHide()
 		// shell that is merely busy refuses every add and retries on its own: asking about
 		// registration here would switch extra icons on and raise a dialog every two seconds
 		// during a logon, which is the failure mode the whole program avoids elsewhere.
-		if (_order.Any(s => s.Settings.Enabled))
+		if (_order.Any(s => s.Settings.Enabled && s.Guid != Guid.Empty))
 		{
 			_ensuredVisible = false;   // this occurrence is over; the next one is told again
 			return;
@@ -4098,9 +4271,9 @@ bool CanHide()
 		// later would drop the change, and saving without it would drop the edit. Only down here,
 		// past the check above, because this runs every tick and the file is asked with a syscall.
 		var current = CatchUpWithFile();
-		if (_order.Any(s => s.Settings.Enabled)) return;   // the edit switched one on itself
+		if (_order.Any(s => s.Settings.Enabled && s.Guid != Guid.Empty)) return;
 
-		var first = _order.FirstOrDefault(s => s.Icon is not null) ?? _order[0];
+		var first = _order.FirstOrDefault(s => s.Icon is not null) ?? _order.First(s => s.Guid != Guid.Empty);
 		Own(first).Enabled = true;
 		// Not over a file caught half-written: the icon is on in memory, and the reload that
 		// follows the finished edit brings this check round again if it still hides them all.
@@ -4122,50 +4295,58 @@ bool CanHide()
 
 	// ---- windows ----
 
+	internal void RequestSummary()
+	{
+		try { _sync.BeginInvoke(new Action(() => { if (!_disposed) ShowSummary(byScore: true); })); }
+		catch (InvalidOperationException) { /* the UI has already closed */ }
+	}
+
 	private void ShowSummary(bool byScore = false)
 	{
-		// Version 4 of the tray protocol sends NIN_SELECT for every click, and the second one
-		// arrives inside the modal loop of the first window — two identical windows for one
-		// double click, one on top of the other.
 		if (_summaryOpen) return;
 		_summaryOpen = true;
-		try
-		{
-			var ci = CultureInfo.InvariantCulture;
-			var text = new StringBuilder();
-			if (byScore)
-			{
-				text.AppendLine("По остроте состояния (усл. ед.: 78 — жёлтый порог метрики, 100 — красный)");
-				foreach (var slot in _order.OrderByDescending(s => s.Level).ThenByDescending(s => Score(s) ?? -1))
-					text.AppendLine($"    {Rank(slot),4}  {State(slot)}  {LabelOf(slot),-32} {Reading(slot)} {Detail(slot)}{RequiredMark(slot)}");
-			}
-			else
-			{
-				foreach (var group in Groups)
-				{
-					var members = _order.Where(s => s.Metric.Group == group).OrderBy(s => s.Metric.Order).ToList();
-					if (members.Count == 0) continue;
-					text.AppendLine(group);
-					foreach (var slot in members)
-						text.AppendLine($"    {State(slot)}  {LabelOf(slot),-32} {Reading(slot)} {Detail(slot)}{RequiredMark(slot)}");
-					text.AppendLine();
-				}
-			}
-			text.AppendLine();
-			var dead = _order.Count(s => s.Dead);
-			text.AppendLine($"тик {_tick.ToString(ci)}, без данных: {dead.ToString(ci)}, " +
-							$"обязательных без данных: {_requiredMissing}; ошибок за сеанс: {_tickErrors.ToString(ci)}");
-			TextWindow("TrayMon — сводка", text.ToString());
-		}
+		try { TextWindow("TrayMon — сводка", "", refresh: () => SummaryText(byScore)); }
 		finally { _summaryOpen = false; }
 	}
 
-	/// <summary>
-	/// Value and unit for the summary window: the number itself with the unit it is in, which is
-	/// what the CSV trail writes too. The plate's text used to go next to that unit — and the plate
-	/// changes unit under its own feet, so a fan read "1.2 об/мин", 1.5 TB free read "1.5 ГБ".
-	/// What has no number of its own (the summary icon) keeps its plate text.
-	/// </summary>
+	private string SummaryText(bool byScore)
+	{
+		var text = new StringBuilder();
+		foreach (var slot in _order)
+		{
+			if (slot.Id == "worst") continue;
+			var overflow = slot.Guid == Guid.Empty && !slot.Dead && slot.Settings.Required == true;
+			if (!(byScore && (slot.Level >= Alarm.Warning || slot.Dead && slot.Settings.Required == true)) && !overflow)
+				continue;
+			if (text.Length == 0) text.AppendLine("Требуют внимания");
+			var why = overflow ? "без значка — все позиции заняты · " : "";
+			text.AppendLine($"    {LabelOf(slot)} · {State(slot).Trim()} · {why}{slot.LastDetail}");
+		}
+		if (text.Length > 0) text.AppendLine();
+		string Row(IconSlot s) => $"{State(s)}  {LabelOf(s),-32} {Reading(s)} {Detail(s)}{RequiredMark(s)}";
+		if (byScore)
+		{
+			text.AppendLine("По остроте состояния (усл. ед.: 78 — жёлтый порог метрики, 100 — красный)");
+			foreach (var slot in _order.OrderByDescending(s => s.Level).ThenByDescending(s => Score(s) ?? -1))
+				text.AppendLine($"    {Rank(slot),4}  {Row(slot)}");
+		}
+		else
+		{
+			foreach (var group in Groups)
+			{
+				var members = _order.Where(s => s.Metric.Group == group).OrderBy(s => s.Metric.Order).ToList();
+				if (members.Count == 0) continue;
+				text.AppendLine(group);
+				foreach (var slot in members) text.AppendLine("    " + Row(slot));
+				text.AppendLine();
+			}
+		}
+		text.AppendLine();
+		text.AppendLine($"тик {_tick}, без данных: {_order.Count(s => s.Dead)}, " +
+			$"обязательных без данных: {_requiredMissing}; ошибок за сеанс: {_tickErrors}");
+		return text.ToString();
+	}
+
 	private static string RequiredMark(IconSlot slot) => slot.Settings.Required == true ? " [обязательный]" : "";
 
 	private static string Reading(IconSlot slot)
@@ -4198,12 +4379,31 @@ bool CanHide()
 		return name.PadRight(10);
 	}
 
-	private static string Detail(IconSlot slot)
+	private string Detail(IconSlot slot)
 	{
 		var measured = slot.MeasuredAt == default
 			? ""
 			: $"   [{slot.MeasuredAt.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}]";
-		return slot.LastDetail.Replace("\n", " · ") + measured;
+		var waiting = AwaitingReader(slot) ? "   ожидание после сна" : "";
+		return (slot.LastDetail + slot.DetailTail).Replace("\n", " · ") + measured + waiting + ReleaseHint(slot);
+	}
+
+	private string ReleaseHint(IconSlot slot)
+	{
+		if (slot.Level < Alarm.Warning || slot.Id == "worst" || slot.Severity is not double severity) return "";
+		static string Number(double n) => n.ToString("0.########", CultureInfo.InvariantCulture).Replace('.', ',');
+		if (slot.Metric == FreeMetric && slot.GbLevel == slot.Level)
+		{
+			var gb = slot.Level == Alarm.Critical ? slot.Settings.CritGb : slot.Settings.WarnGb;
+			if (gb is double limit && slot.LastValue > limit)
+				return $"   порог {Number(limit)} ГБ, тревога по остатку снимется выше {Number(limit + Steps.Margin(limit))} ГБ";
+		}
+		var threshold = slot.Level == Alarm.Critical ? CritOf(slot) : WarnOf(slot);
+		if (severity >= threshold) return "";
+		var boundary = Alarm.Release(threshold, CritOf(slot));
+		return slot.Metric.Inverted
+			? $"   было ≤{Number(100 - threshold)} %, {Alarm.Name(slot.Level)} снимется выше {Number(100 - boundary)} %"
+			: $"   было ≥{Number(threshold)} {slot.Metric.Unit}, {Alarm.Name(slot.Level)} снимется ниже {Number(boundary)} {slot.Metric.Unit}";
 	}
 
 	/// <summary>
@@ -4211,7 +4411,18 @@ bool CanHide()
 	/// it was already in memory and visible only from a console mode that a
 	/// requireAdministrator manifest makes awkward to reach.
 	/// </summary>
-	private void ShowDiagnostics()
+	private void ShowDiagnostics() =>
+		TextWindow("TrayMon — диагностика", "", DiagnosticsText, PublicDiagnostics, TestNotification);
+
+	private string TestNotification()
+	{
+		var carrier = _order.FirstOrDefault(CarriesMenu)?.Icon;
+		return carrier?.Notify("TrayMon", "Проверка уведомлений. Это тестовое сообщение.", warning: false) == true
+			? "Запрос передан Windows. Показ зависит от настроек уведомлений."
+			: "Не удалось передать уведомление через значок.";
+	}
+
+	private string DiagnosticsText()
 	{
 		var ci = CultureInfo.InvariantCulture;
 		var text = new StringBuilder();
@@ -4244,19 +4455,22 @@ bool CanHide()
 		// When each background source last finished, and when it will be asked again. "Загружен" and
 		// "отвечает" say nothing about whether the number on the screen was measured a second or an
 		// hour ago, and that is the question a grey-looking tray actually raises.
-		text.AppendLine("фоновые источники (последнее измерение → следующая попытка):");
-		Age(text, "датчики, вентиляторы", _r.SlowAt, _slowAt, SlowEveryMs);
-		if (ShouldReadTopIo()) Age(text, "процессы по в/в", _r.TopIoAt, _topIoAt, TopIoEveryMs);
+		text.AppendLine("фоновые источники (последний ответ, попытка и следующий опрос):");
+		if (_lhm.Disabled) text.AppendLine("  датчики, вентиляторы: выключены настройкой Sensors.UseSensorDriver");
+		else Age(text, "датчики, вентиляторы", _slowSuccess, _r.SlowAt, _slowAt, SlowEveryMs);
+		if (ShouldReadTopIo()) Age(text, "процессы по в/в", _topIoSuccess, _r.TopIoAt, _topIoAt, TopIoEveryMs);
 		else text.AppendLine("  процессы по в/в: опрос приостановлен (тома скрыты или нет обмена)");
-		Age(text, "температуры дисков", _r.DisksAt, _diskAt, DiskEveryMs);
-		Age(text, "свободное место", _r.SpaceAt, _spaceAt, SpaceEveryMs);
-		Age(text, "диски за RAID", _r.RaidAt, Math.Max(_raidAt, _raidRetryAt), RaidEveryMs);
-		Age(text, "ИБП", _r.UpsAt, Math.Max(_upsAt, _upsRetryAt), UpsEveryMs);
+		Age(text, "температуры дисков", _disksSuccess, _r.DisksAt, _diskAt, DiskEveryMs);
+		Age(text, "свободное место", _spaceSuccess, _r.SpaceAt, _spaceAt, SpaceEveryMs);
+		Age(text, "диски за RAID", _raidSuccess, _r.RaidAt, Math.Max(_raidAt, _raidRetryAt), RaidEveryMs);
+		Age(text, "ИБП", _upsSuccess, _r.UpsAt, Math.Max(_upsAt, _upsRetryAt), UpsEveryMs);
 		text.AppendLine();
 		text.AppendLine($"файл настроек:    {Config.Path}");
 		if (_config.LoadError is not null) text.AppendLine($"                  {_config.LoadError}");
 		if (_config.LoadNote is not null) text.AppendLine($"                  {_config.LoadNote}");
 		var legacyDisks = _config.Icons.Keys.Count(LegacyDiskId);
+		foreach (var id in _config.Icons.Keys.Where(id => LegacyRaidIndex(id) && !_slots.ContainsKey(id)))
+			text.AppendLine($"  {id} — старый индекс RAID не применён. Скопируйте локальный ключ нужного диска из меню.");
 		if (legacyDisks > 0)
 		{
 			text.AppendLine($"                  старых настроек дисков: {legacyDisks} — не применены; проверьте серийник перед переносом");
@@ -4339,16 +4553,19 @@ bool CanHide()
 		text.AppendLine($"вызовов в трей:   {TrayValueIcon.ShellCalls.ToString(ci)} " +
 						$"({(_tick > 0 ? (TrayValueIcon.ShellCalls / (double)_tick) : 0).ToString("0.00", ci)} на тик)");
 		text.AppendLine($"ошибок за сеанс:  {_tickErrors.ToString(ci)}");
-if (_config.Log.Enabled)
+		text.AppendLine($"журнал CSV:       {(_config.Log.Enabled ? "включён" : "выключен")} · {LogPath}");
+		lock (_logQueue)
 		{
-			lock (_logQueue)
+			text.AppendLine($"  очередь {_logQueue.Count}; писатель {(_logWriting != 0 ? "занят" : "свободен")}");
+			text.AppendLine($"  пропущено интервалов: {_logDropped} (очередь), {_logFailed} (ошибка), {_logRejected} (путь)");
+			text.AppendLine($"  последняя запись: {_logSucceededAt?.ToString("G", ci) ?? "—"}");
+			if (!string.Equals(_logSucceededPath, LogPath, StringComparison.OrdinalIgnoreCase))
 			{
-				text.AppendLine($"журнал CSV:       очередь {_logQueue.Count}; писатель {(_logWriting != 0 ? "занят" : "свободен")}");
-				text.AppendLine($"  пропущено интервалов: {_logDropped} (очередь), {_logFailed} (ошибка), {_logRejected} (путь)");
-				text.AppendLine($"  последняя запись: {_logSucceededAt?.ToString("G", ci) ?? "—"}");
-				if (_logLastError is not null)
-					text.AppendLine($"  последняя ошибка: {_logFailedAt?.ToString("G", ci)} — {_logLastError}");
+				if (_logSucceededPath is not null) text.AppendLine("  последняя успешная запись в " + _logSucceededPath);
+				if (_config.Log.Enabled) text.AppendLine("  запись по текущему пути ещё не подтверждена");
 			}
+			if (_logLastError is not null)
+				text.AppendLine($"  последняя ошибка: {_logFailedAt?.ToString("G", ci)} — {_logLastError}");
 		}
 		if (_lastTickError is not null) text.AppendLine($"последняя:        {_lastTickError}");
 		if (WindowsLog.LastError is not null) text.AppendLine($"                  {WindowsLog.LastError}");
@@ -4358,7 +4575,7 @@ if (_config.Log.Enabled)
 			text.AppendLine("переходы тревог (последние):");
 			foreach (var entry in _journal) text.AppendLine("    " + entry.Line);
 		}
-		TextWindow("TrayMon — диагностика", text.ToString(), PublicDiagnostics());
+		return text.ToString();
 	}
 
 	/// <summary>
@@ -4381,16 +4598,17 @@ if (_config.Log.Enabled)
 	}
 
 	/// <summary>One line about a background source: how old its snapshot is and when it is due.</summary>
-	private void Age(StringBuilder text, string what, long measuredAt, long nextAt, int periodMs)
+	private void Age(StringBuilder text, string what, long measuredAt, long attemptedAt, long nextAt, int periodMs)
 	{
 		var ci = CultureInfo.InvariantCulture;
-		var now = Environment.TickCount64;
+		var now = NowMs;
 		var age = measuredAt == 0
 			? "ни разу"
 			: ((now - measuredAt) / 1000).ToString(ci) + " с назад" +
 			  (Fresh(measuredAt, periodMs) ? "" : " — УСТАРЕЛО");
 		var next = nextAt <= now ? "в следующем тике" : ((nextAt - now) / 1000).ToString(ci) + " с";
-		text.AppendLine($"    {what,-22} {age,-22} {next}");
+		var attempt = attemptedAt == 0 ? "ни разу" : $"{Math.Max(0, now - attemptedAt) / 1000} с назад";
+		text.AppendLine($"    {what,-22} ответ: {age}, попытка: {attempt}, следующий: {next}");
 	}
 
 	private static string Version =>
@@ -4435,7 +4653,9 @@ if (_config.Log.Enabled)
 
 		var report = Autostart.Uninstall(alsoSettings);
 		report.Add("");
-		report.Add("Осталось удалить сам файл TrayMon.exe и папку программы.");
+		if (!alsoSettings) report.Add("Сохраните копию настроек перед удалением папки: " + Config.Path);
+		report.Add("Журналы не удалены. Проверьте CSV и его копии: " + LogPath);
+		report.Add("После выхода удалите файлы программы. Сначала скопируйте всё нужное из папки.");
 		TextWindow("TrayMon — удаление", string.Join('\n', report));
 		ExitThread();
 	}
@@ -4478,7 +4698,7 @@ if (_config.Log.Enabled)
 				   "    • задача планировщика (только если она запускает эту копию)\n" +
 				   "    • ярлык на рабочем столе (только если он ведёт на эту копию)\n" +
 				   "    • запомненные Windows позиции значков этой копии\n\n" +
-				   "Сам файл TrayMon.exe программа не удаляет — уберите его вручную после выхода.",
+				   "После выхода удалите файлы программы вручную. Сначала сохраните нужные настройки и журналы.",
 		};
 		var keep = new CheckBox
 		{
@@ -4532,7 +4752,8 @@ if (_config.Log.Enabled)
 	}
 
 	/// <summary>A read-only window for text worth copying — diagnostics, the summary, a report.</summary>
-	private static void TextWindow(string title, string text, string publicReport = null)
+	private static void TextWindow(string title, string text, Func<string> refresh = null,
+		Func<string> report = null, Func<string> test = null)
 	{
 		// Declared before the form so it outlives every control that points at it, and is
 		// released on the way out whatever happens inside.
@@ -4564,7 +4785,7 @@ if (_config.Log.Enabled)
 		};
 		var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, AutoSize = true };
 		var close = new Button { Text = "Закрыть", AutoSize = true, DialogResult = DialogResult.OK };
-		var copy = new Button { Text = publicReport is null ? "Копировать" : "Копировать полностью", AutoSize = true };
+		var copy = new Button { Text = report is null ? "Копировать" : "Копировать полностью", AutoSize = true };
 		var status = new Label { AutoSize = true, Padding = new Padding(0, 8, 0, 0), AccessibleName = "Результат копирования" };
 		copy.Click += (_, _) =>
 		{
@@ -4573,7 +4794,36 @@ if (_config.Log.Enabled)
 		};
 		buttons.Controls.Add(close);
 		buttons.Controls.Add(copy);
-		if (publicReport is not null)
+		string publicReport = null;
+		if (refresh is not null)
+		{
+			void UpdateSnapshot()
+			{
+				var stamp = DateTimeOffset.Now.ToString("dd.MM.yyyy HH:mm:ss zzz", CultureInfo.InvariantCulture);
+				form.Text = title + " · " + stamp;
+				box.Text = ("Снимок " + stamp + "\n" + refresh()).ReplaceLineEndings(Environment.NewLine);
+				publicReport = report?.Invoke();
+				status.Text = "";
+			}
+			var update = new Button { Text = "Обновить (F5)", AutoSize = true };
+			update.Click += (_, _) => UpdateSnapshot();
+			form.KeyPreview = true;
+			form.KeyDown += (_, e) =>
+			{
+				if (e.KeyCode != Keys.F5) return;
+				e.SuppressKeyPress = true;
+				UpdateSnapshot();
+			};
+			buttons.Controls.Add(update);
+			UpdateSnapshot();
+		}
+		if (test is not null)
+		{
+			var check = new Button { Text = "Проверить уведомление", AutoSize = true };
+			check.Click += (_, _) => status.Text = test();
+			buttons.Controls.Add(check);
+		}
+		if (report is not null)
 		{
 			var safe = new Button { Text = "Копировать для отчёта…", AutoSize = true };
 			safe.Click += (_, _) => TextWindow("TrayMon — предпросмотр отчёта", publicReport);
@@ -4589,7 +4839,8 @@ if (_config.Log.Enabled)
 		form.ShowDialog();
 	}
 
-	private static string Prompt(string title, string current)
+	private static string Prompt(string title, string current, string second = null,
+		Func<TextBox, TextBox, bool> save = null)
 	{
 		using var form = new Form
 		{
@@ -4615,14 +4866,28 @@ if (_config.Log.Enabled)
 		};
 		var caption = new Label { Text = title, AutoSize = true, MaximumSize = new Size(360, 0), Margin = new Padding(0, 0, 0, 6) };
 		var box = new TextBox { Text = current, Width = 360, Margin = new Padding(0, 0, 0, 8) };
+		var red = second is null ? null : new TextBox { Text = second, Width = 360 };
 		var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
 		var cancel = new Button { Text = "Отмена", AutoSize = true, DialogResult = DialogResult.Cancel };
 		var ok = new Button { Text = "OK", AutoSize = true, DialogResult = DialogResult.OK };
 		buttons.Controls.Add(cancel);
 		buttons.Controls.Add(ok);
 		layout.Controls.Add(caption, 0, 0);
-		layout.Controls.Add(box, 0, 1);
-		layout.Controls.Add(buttons, 0, 2);
+		var row = 1;
+		if (red is not null)
+		{
+			layout.RowCount = 6;
+			layout.Controls.Add(new Label { Text = "Жёлтый порог", AutoSize = true }, 0, row++);
+			ok.DialogResult = DialogResult.None;
+			ok.Click += (_, _) => { if (save(box, red)) form.DialogResult = DialogResult.OK; };
+		}
+		layout.Controls.Add(box, 0, row++);
+		if (red is not null)
+		{
+			layout.Controls.Add(new Label { Text = "Красный порог", AutoSize = true }, 0, row++);
+			layout.Controls.Add(red, 0, row++);
+		}
+		layout.Controls.Add(buttons, 0, row);
 		form.Controls.Add(layout);
 		form.AcceptButton = ok;
 		form.CancelButton = cancel;

@@ -37,6 +37,92 @@ public sealed class ConfigTests : IDisposable
 	}
 
 	[Fact]
+	public void InvalidIntervalsAndUnreachablePercentagesAreExplainedBeforeSaving()
+	{
+		File.WriteAllText(Config.Path, """
+			{"TickMs":1000,"Ups":{"Port":0,"TimeoutMs":5},"Log":{"Enabled":true,"EverySeconds":15,"MaxMb":0},
+			 "Icons":{"cpu":{"Warn":101,"Crit":110},"cpu.temp":{"Warn":101,"Crit":110},"net.demo":{"Crit":120}}}
+			""");
+		var config = Config.Read();
+		Assert.Null(config.LoadError);
+		Assert.True(config.Log.Enabled);
+		foreach (var note in new[] { "TickMs → 2000", "Ups.Port → 161", "Ups.TimeoutMs → 1500",
+			"Log.EverySeconds → 60", "Log.MaxMb → 32", "cpu — порог выше 100 %" })
+			Assert.Contains(note, config.LoadNote);
+		Assert.DoesNotContain("cpu.temp", config.LoadNote);
+		Assert.DoesNotContain("net.demo", config.LoadNote);
+		Assert.Equal(110, config.Get("cpu").Crit);
+	}
+
+	[Fact]
+	public void InitialReloadPreservesVisibilityAndOpeningCreatesTheCurrentFile()
+	{
+		var state = new TrayState();
+		TrayState.Set(state.App, "_firstRun", true);
+		state.Slot("cpu");
+		state.Slot("uptime", "UptimeMetric");
+		Assert.False((bool)state.Call("ReloadConfig", true));
+		Assert.False(state.Config.Get("uptime").Enabled);
+		Assert.True((bool)state.Call("PrepareConfigFile", new object[] { null }));
+		Assert.False(Config.Read().Get("uptime").Enabled);
+		File.WriteAllText(Config.Path, "{\"TickMs\":6000}");
+		Assert.True((bool)state.Call("PrepareConfigFile", new object[] { null }));
+		Assert.Equal(6000, Config.Read().TickMs);
+	}
+
+	[Fact]
+	public void ReplacingThresholdsRescoresTheSameSampleBothWays()
+	{
+		var state = new TrayState();
+		state.Readings.CpuLoad = 50;
+		state.Call("ShowCore");
+		state.Call("ShowWorst");
+		foreach (var crit in new[] { 85, 45, 85 })
+		{
+			var settings = new Config();
+			settings.For("cpu").Warn = 35;
+			settings.For("cpu").Crit = crit;
+			File.WriteAllText(Config.Path, System.Text.Json.JsonSerializer.Serialize(settings));
+			Assert.True((bool)state.Call("ReloadConfig", true));
+			var worst = state.Find("worst");
+			Assert.Equal(crit == 45 ? Alarm.Critical : Alarm.Warning, TrayState.Get(worst, "Level"));
+			Assert.Equal(Scale.Score(50, 35, crit), TrayState.Get(worst, "LastValue"));
+			Assert.Contains(crit == 45 ? ";111;усл. ед.;111.0;ok;" : ";84.6;ok;", state.App.CsvRows(DateTimeOffset.UnixEpoch));
+		}
+	}
+
+	[Fact]
+	public void RestoringAutomaticTemperatureLimitsKeepsOtherSettings()
+	{
+		var state = new TrayState();
+		const string id = "disk.Test@A";
+		var settings = state.Config.For(id);
+		settings.NotifyOnCritical = false;
+		settings.Color = "#ABCDEF";
+		settings.Warn = 55;
+		settings.Crit = 65;
+		TrayState.Set(state.App, "_diskPool", new GuidPool("test", "disk", new[] { Guid.NewGuid() }));
+		void Sample(int crit)
+		{
+			state.Readings.DisksAt = ++state.Now;
+			state.Readings.Disks = new() { new DiskReading("Test", 81, null, null) { Serial = "A", Limits = (crit - 5, crit) } };
+			TrayState.Set(state.App, "_disksVersion", crit);
+			state.Call("ShowDisks");
+		}
+		Sample(85);
+		var slot = state.Find(id);
+		state.Call("RestoreLimits", slot);
+		var saved = Config.Read().Get(id);
+		Assert.Null(saved.Warn);
+		Assert.Null(saved.Crit);
+		Assert.False(saved.NotifyOnCritical);
+		Assert.Equal("#ABCDEF", saved.Color);
+		Assert.Equal(Alarm.Warning, TrayState.Get(slot, "Level"));
+		Sample(80);
+		Assert.Equal(Alarm.Critical, TrayState.Get(slot, "Level"));
+	}
+
+	[Fact]
 	public void RoundTripsWhatTheMenuWrites()
 	{
 		var config = new Config();

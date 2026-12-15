@@ -84,6 +84,7 @@ public sealed class UpsSettings
 {
 	private string _host = "127.0.0.1";
 	private int _port = 161;
+	internal bool InvalidPort, InvalidTimeout;
 	private string _community = "public";
 	private int _timeoutMs = 1500;
 
@@ -96,7 +97,7 @@ public sealed class UpsSettings
 	public int Port
 	{
 		get => _port;
-		set { if (value is > 0 and <= 65535) _port = value; }
+		set { if (value is > 0 and <= 65535) _port = value; else InvalidPort = true; }
 	}
 
 	public string Community
@@ -113,7 +114,7 @@ public sealed class UpsSettings
 	public int TimeoutMs
 	{
 		get => _timeoutMs;
-		set { if (value is >= 200 and <= 30000) _timeoutMs = value; }
+		set { if (value is >= 200 and <= 30000) _timeoutMs = value; else InvalidTimeout = true; }
 	}
 }
 
@@ -282,13 +283,14 @@ public sealed class LogSettings
 {
 	private int _everySeconds = 60;
 	private int _maxMb = 32;
+	internal bool InvalidInterval, InvalidSize;
 
 	public bool Enabled { get; set; }
 
 	public int EverySeconds
 	{
 		get => _everySeconds;
-		set { if (value >= 30) _everySeconds = value; }
+		set { if (value >= 30) _everySeconds = value; else InvalidInterval = true; }
 	}
 
 	/// <summary>Where to write; empty means TrayMon.csv next to the executable.</summary>
@@ -302,7 +304,7 @@ public sealed class LogSettings
 	public int MaxMb
 	{
 		get => _maxMb;
-		set { if (value is >= 1 and <= 4096) _maxMb = value; }
+		set { if (value is >= 1 and <= 4096) _maxMb = value; else InvalidSize = true; }
 	}
 }
 
@@ -348,7 +350,7 @@ public sealed class Config : IGuidStore
 	public int TickMs
 	{
 		get => _tickMs;
-		set { if (value is >= 2000 and <= 60000) _tickMs = value; }
+		set { if (value is >= 2000 and <= 60000) _tickMs = value; else _invalidTick = true; }
 	}
 
 	public Dictionary<string, IconSettings> Icons { get; set; } = new();
@@ -389,10 +391,13 @@ public sealed class Config : IGuidStore
 	/// <summary>The file was read, but something in it had to be adjusted or ignored. Shown by
 	/// <c>--once</c> and in the diagnostics window; never a dialog.</summary>
 	[JsonIgnore]
-	public string LoadNote => _skipped.Count == 0
-		? null
-		: "файл прочитан, но непригодные значения пропущены (" + string.Join(", ", _skipped) +
-		  ") — остальные настройки взяты из файла";
+	public string LoadNote => _skipped.Count + _warnings.Count == 0 ? null :
+		(_skipped.Count == 0 ? "" : "файл прочитан, но непригодные значения пропущены (" +
+			string.Join(", ", _skipped) + ") — остальные настройки взяты из файла") +
+		(_warnings.Count == 0 ? "" : " Проверьте настройки: " + string.Join(", ", _warnings));
+
+	private bool _invalidTick;
+	private readonly List<string> _warnings = new();
 
 	/// <summary>What was dropped, by <see cref="Validate"/> on reading and by
 	/// <see cref="KeepInOrder"/> once the built-in half of a threshold pair is known.</summary>
@@ -541,8 +546,19 @@ public sealed class Config : IGuidStore
 	/// number handling of System.Text.Json refuses them, and the file is then not read at all —
 	/// <see cref="LoadError"/>, and on start-up a <c>.bad</c>.
 	/// </remarks>
+	internal static bool Unreachable(string id, double? warn, double? crit) =>
+		(warn > 100 || crit > 100) &&
+		(id is "cpu" or "ram" || id.StartsWith("free.", StringComparison.Ordinal) ||
+		 id.StartsWith("vram.", StringComparison.Ordinal) ||
+		 (id.StartsWith("gpu.", StringComparison.Ordinal) && !id.StartsWith("gpu.temp.", StringComparison.Ordinal)));
+
 	private void Validate()
 	{
+		if (_invalidTick) _skipped.Add($"TickMs → {TickMs}");
+		if (Ups.InvalidPort) _skipped.Add($"Ups.Port → {Ups.Port}");
+		if (Ups.InvalidTimeout) _skipped.Add($"Ups.TimeoutMs → {Ups.TimeoutMs}");
+		if (Log.InvalidInterval) _skipped.Add($"Log.EverySeconds → {Log.EverySeconds}");
+		if (Log.InvalidSize) _skipped.Add($"Log.MaxMb → {Log.MaxMb}");
 		foreach (var (id, s) in Icons)
 		{
 			if (s is null) continue;
@@ -566,6 +582,7 @@ public sealed class Config : IGuidStore
 				s.Warn = null;
 				s.Crit = null;
 			}
+			if (Unreachable(id, s.Warn, s.Crit)) _warnings.Add(id + " — порог выше 100 % недостижим");
 			if (!Sane(s.WarnGb) || !Sane(s.CritGb) || (s.WarnGb.HasValue && s.CritGb.HasValue && s.WarnGb <= s.CritGb))
 			{
 				// Gigabytes left, so the red threshold is the *lower* number here.
@@ -819,6 +836,7 @@ public bool Save(out string error) => Save(out error, out _);
 	public void Tidy(string id)
 	{
 		if (!Icons.TryGetValue(id, out var s)) return;
+		if (id == "cpu.temp" && s.Enabled) return;   // explicit visibility survives a disabled driver
 		if (s.Enabled && s.Color is null && s.Label is null && s.Ink is null && s.Warn is null &&
 			s.Crit is null && s.Alerts is null && s.NotifyOnCritical is null && s.Required is null &&
 			s.Stall is null && s.WarnGb is null && s.CritGb is null)
