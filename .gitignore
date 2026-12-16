@@ -9,6 +9,7 @@ obj/
 out/
 output/
 .tmp/
+rust/target/
 *.user
 
 # runtime files, not part of the source

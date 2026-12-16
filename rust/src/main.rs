@@ -1,0 +1,124 @@
+#![windows_subsystem = "windows"]
+mod app;
+mod config;
+mod engine;
+mod gpu;
+mod hardware;
+mod log;
+mod menu;
+mod model;
+mod panel;
+mod perf;
+mod provider;
+#[cfg(test)]
+mod tests;
+mod tray;
+mod ups;
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    ptr::null_mut,
+    sync::OnceLock,
+};
+use windows_sys::Win32::{
+    System::{Console::*, SystemInformation::*, Time::*},
+    UI::Shell::*,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn folder() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| std::env::current_exe().unwrap().parent().unwrap().into())
+}
+fn program_files() -> Option<PathBuf> {
+    let mut buf = [0; 260];
+    if unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_PROGRAM_FILES as i32,
+            null_mut(),
+            0,
+            buf.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buf[..buf.iter().position(|v| *v == 0)?],
+    )))
+}
+fn system_path(name: &str) -> Option<PathBuf> {
+    let mut buf = [0; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), 260) } as usize;
+    if n == 0 || n >= 260 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])).join(name))
+}
+fn now() -> u64 {
+    unsafe { GetTickCount64() }
+}
+fn elevated() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+fn stamp() -> String {
+    let mut time = Default::default();
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    unsafe {
+        GetLocalTime(&mut time);
+    }
+    let active = unsafe { GetTimeZoneInformation(&mut zone) };
+    let offset = -(zone.Bias
+        + match active {
+            2 => zone.DaylightBias,
+            1 => zone.StandardBias,
+            _ => 0,
+        });
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}{:02}:{:02}",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        if offset < 0 { '-' } else { '+' },
+        offset.abs() / 60,
+        offset.abs() % 60
+    )
+}
+fn output(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+fn main() {
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let has = |k: &str| args.iter().any(|a| a == k);
+    let ticks = args
+        .windows(2)
+        .find(|p| p[0] == "--ticks")
+        .and_then(|p| p[1].parse::<u64>().ok())
+        .map(|v| v.clamp(1, 100));
+    if has("--once") || has("--measure") || has("--help") {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    if has("--help") {
+        output("TrayMon.exe [--once [--icons] [--ticks N] [--report]] [--measure [--ticks N]]\n");
+        return;
+    }
+    if has("--once") {
+        std::process::exit(engine::once(
+            has("--icons") || has("--report"),
+            ticks.unwrap_or(1),
+        ));
+    }
+    std::process::exit(app::run(has("--measure"), ticks));
+}

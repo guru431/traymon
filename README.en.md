@@ -6,6 +6,15 @@ windows, no graphs. Written to replace HWiNFO64 + AIDA64, which together were ea
 
 *(Русская версия: [README.md](README.md). The program's own interface is in Russian.)*
 
+**Rust port for Windows x64.** Run `.\rust\Build.ps1` to build the standalone executable
+in `out\rust-native`. Add `-WithProvider` for `out\rust` with the optional .NET 8 module
+for LibreHardwareMonitor sensors, RAID via smartctl, logon tasks, shortcuts and external
+CSV path checks. Both builds use the adjacent `TrayMon.json`, the same device keys and
+the same single-instance lock. Run one version at a time. Rust uses native Windows menus
+and dialogs, with separate colour controls and no theme override or appearance preview.
+The figures and instructions below describe the C# build. See the [Rust build guide](rust/README.md)
+and [separate measurements](docs/rust-verification.md) in Russian.
+
 | | CPU | Private RAM |
 |---|---|---|
 | **TrayMon** (17 icons) | **0.52 %** of a core | 48 MB |

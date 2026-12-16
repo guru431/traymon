@@ -250,6 +250,22 @@
 
 ## Сборка и проверка
 
+Для [версии на Rust](rust/README.md) из корня проекта в PowerShell
+
+```powershell
+.\rust\Build.ps1
+.\rust\Build.ps1 -WithProvider
+.\rust\Test.ps1 -Filter hysteresis
+.\rust\Test.ps1
+.\rust\Test.ps1 -Full
+cargo fmt --manifest-path rust\Cargo.toml --check
+cargo clippy --manifest-path rust\Cargo.toml --all-targets --locked -- -D warnings
+```
+
+`Test.ps1` ограничивает время тестового процесса 30 секундами после компиляции.
+`-Full` включает проверку окон Win32 и требует сеанса Windows. Сборка Rust
+публикуется в отдельной папке. Обе версии используют одни GUID и мьютекс.
+
 ```powershell
 dotnet publish src/TrayMon.csproj -c Release -o out
 out\TrayMon.exe --once                    # из консоли, открытой ОТ АДМИНИСТРАТОРА
