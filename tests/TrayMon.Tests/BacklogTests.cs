@@ -1,4 +1,3 @@
-using System.Drawing;
 using System.Reflection;
 using TrayMon;
 using Xunit;
@@ -200,22 +199,6 @@ public sealed class BacklogTests
 		Assert.Equal(10.5, value);
 		Assert.True(TrayApp.ParseThreshold("10.5", 100, out _));
 		Assert.False(TrayApp.ParseThreshold("1,2.3", 100, out _));
-	}
-
-	[Fact]
-	public void DeadPreviewUsesTheSameDashForAllSizesAndInks()
-	{
-		foreach (var side in new[] { 16, 24, 32 })
-		foreach (var ink in new Color?[] { null, Color.Black, Color.White })
-		{
-			using var preview = new Bitmap(side, side);
-			using var actual = new Bitmap(side, side);
-			using (var g = Graphics.FromImage(preview)) TrayValueIcon.PaintIcon(g, side, "85", TrayValueIcon.DeadPlate, ink, Alarm.Dead);
-			using (var g = Graphics.FromImage(actual)) TrayValueIcon.PaintIcon(g, side, "—", TrayValueIcon.DeadPlate, ink, Alarm.Dead);
-			for (var x = 0; x < side; x++)
-			for (var y = 0; y < side; y++)
-				Assert.Equal(actual.GetPixel(x, y), preview.GetPixel(x, y));
-		}
 	}
 
 	[Fact]

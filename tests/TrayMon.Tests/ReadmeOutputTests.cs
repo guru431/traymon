@@ -4,6 +4,11 @@ using Xunit;
 
 namespace TrayMon.Tests;
 
+// Windows PowerShell startup can exceed the per-test budget while other collections are running.
+[CollectionDefinition(nameof(ReadmeOutputCollection), DisableParallelization = true)]
+public sealed class ReadmeOutputCollection { }
+
+[Collection(nameof(ReadmeOutputCollection))]
 public sealed class ReadmeOutputTests
 {
 	[Fact]
