@@ -1,6 +1,6 @@
 use crate::config::{Config, GuidPool, flag, name, number};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -48,7 +48,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Kind {
     Cpu,
     CpuTemp,
@@ -232,6 +232,32 @@ impl Kind {
     pub fn color(self) -> u32 {
         self.metric().3
     }
+    pub fn defaults(self) -> Pair {
+        self.metric().4
+    }
+    pub fn group(self) -> &'static str {
+        match self {
+            Cpu | CpuTemp => "Процессор",
+            Ram => "Память",
+            Gpu | Vram | GpuTemp | GpuFan => "Видеокарта",
+            Disk | Raid => "Диски",
+            Fan => "Вентиляторы",
+            Net => "Сеть",
+            Volume | Free => "Тома",
+            Ups | Battery => "Питание",
+            Uptime | Worst => "Прочее",
+        }
+    }
+    pub fn legacy(self, key: &str) -> bool {
+        let digits = key.bytes().all(|c| c.is_ascii_digit());
+        match self {
+            Disk => !key.contains('@'),
+            Raid => digits && key.parse::<i32>().is_ok(),
+            Fan => !key.contains('/'),
+            Gpu | Vram | GpuTemp | GpuFan => digits && key.len() != 8,
+            _ => false,
+        }
+    }
     pub fn pool(self) -> &'static [u8] {
         self.metric().5
     }
@@ -269,13 +295,14 @@ impl Kind {
     pub fn icon_text(self, value: Option<f64>, duty: bool) -> String {
         let Some(v) = value else { return "—".into() };
         match self {
-            Fan | GpuFan if !duty => format!("{:.1}", v / 1000.),
+            Fan | GpuFan if !duty => format!("{:.1}", (v / 100.).round() / 10.),
             Uptime if v / 24. >= 999.5 => "999+".into(),
             Uptime if v >= 99. => format!("{}д", (v / 24.).round()),
             Free if v > 0. && v < 1. => "<1".into(),
-            Free if v >= 1000. => format!("{:.1}", v / 1024.),
-            Net if v.round() >= 10000. => format!("{:.1}", v / 1000.),
-            Volume if v.round() >= 10000. => format!("{:.1}", v / 1024.),
+            Net if v.round() >= 10000. => format!("{:.1}", (v / 100.).round() / 10.),
+            Free | Volume if v >= 1000. && (self == Free || v.round() >= 10000.) => {
+                format!("{:.1}", (v * 10. / 1024.).round() / 10.)
+            }
             _ => v.round().to_string(),
         }
     }
@@ -292,13 +319,35 @@ pub enum Alarm {
 }
 use Alarm::*;
 
+fn compact(text: &str, max: usize) -> String {
+    if text.encode_utf16().count() <= max {
+        return text.into();
+    }
+    let mut left = max.saturating_sub(1);
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            if c.len_utf16() > left {
+                return false;
+            }
+            left -= c.len_utf16();
+            true
+        })
+        .collect();
+    out.push('…');
+    out
+}
+
 impl Alarm {
+    fn release(threshold: f64, crit: f64) -> f64 {
+        threshold - (0.03 * crit).max(0.5).min(threshold / 2.)
+    }
     pub fn level_of(self, value: Option<f64>, (warn, crit): Pair, alerts: bool) -> Self {
         let Some(v) = value else { return Dead };
         if !alerts || warn >= crit {
             return Normal;
         }
-        let release = |threshold: f64| threshold - (0.03 * crit).max(0.5).min(threshold / 2.);
+        let release = |threshold: f64| Self::release(threshold, crit);
         if v >= crit || self == Critical && v >= release(crit) {
             Critical
         } else if v >= warn || self >= Warning && v >= release(warn) {
@@ -356,6 +405,7 @@ pub struct Power {
 
 #[derive(Debug)]
 pub struct Reading {
+    pub facts: Vec<(&'static str, f64)>,
     pub kind: Kind,
     pub key: String,
     pub old_key: Option<String>,
@@ -378,6 +428,7 @@ impl Reading {
             format!("{} {}", kind.label(), key)
         };
         Self {
+            facts: vec![],
             kind,
             key: key.into(),
             label,
@@ -404,11 +455,23 @@ impl Reading {
 }
 
 pub struct Event {
+    pub tag: &'static str,
     pub text: String,
     pub level: Alarm,
 }
 
+pub struct Transition {
+    pub when: u64,
+    pub kind: Kind,
+    pub number: usize,
+    pub before: Alarm,
+    pub after: Alarm,
+    pub required: bool,
+    pub local: String,
+}
+
 pub struct Slot {
+    pub number: usize,
     pub id: String,
     pub suffix: Option<u8>,
     pub kind: Kind,
@@ -425,6 +488,11 @@ pub struct Slot {
     space: Alarm,
     answered: bool,
     previous_alarm: Alarm,
+    state_message: String,
+    unknown_bandwidth: bool,
+    uncertain: bool,
+    confirmed_at: [String; 2],
+    alarm_at: [String; 2],
     has_rpm: bool,
     health: [bool; 2],
     power: Power,
@@ -432,8 +500,14 @@ pub struct Slot {
 }
 
 impl Slot {
-    fn new(data: Reading, suffix: Option<u8>, now: u64) -> Self {
+    fn new(data: Reading, suffix: Option<u8>, now: u64, number: usize) -> Self {
         Self {
+            number,
+            state_message: String::new(),
+            unknown_bandwidth: false,
+            uncertain: false,
+            confirmed_at: Default::default(),
+            alarm_at: Default::default(),
             id: data.id(),
             kind: data.kind,
             suffix,
@@ -473,13 +547,51 @@ impl Slot {
         }
     }
     pub fn live(&self) -> bool {
-        self.level >= Normal
+        self.level >= Normal || self.unknown_bandwidth
     }
     pub fn value(&self) -> Option<f64> {
         self.data.value.filter(|_| self.live())
     }
     pub fn text(&self) -> String {
+        if self.kind == Worst && self.level == Normal && self.value().is_some_and(|v| v < 78.) {
+            return if self.uncertain { "?" } else { "ок" }.into();
+        }
         self.kind.icon_text(self.value(), self.data.duty_only)
+    }
+    pub fn release_hint(&self, cfg: &Config) -> String {
+        if self.level < Warning || self.kind == Worst {
+            return String::new();
+        }
+        let red = self.level == Critical;
+        if self.kind == Free && self.space == self.level {
+            let key = if red { "CritGb" } else { "WarnGb" };
+            if let Some(t) = self.settings(cfg)[key].as_f64()
+                && self.value().is_some_and(|v| v > t)
+            {
+                return format!(
+                    " · порог {t} ГБ, тревога снимется выше {} ГБ",
+                    t + (0.03 * t).max(1.)
+                );
+            }
+        }
+        let (w, c) = self.limits(cfg);
+        let t = if red { c } else { w };
+        if self.severity.is_none_or(|v| v >= t) {
+            return String::new();
+        }
+        let release = Alarm::release(t, c);
+        if self.kind.inverted() {
+            format!(" · тревога снимется выше {:.2} % заряда", 100. - release)
+        } else {
+            format!(
+                " · тревога снимется ниже {release:.2} {}",
+                if self.kind.unit() == "°C" {
+                    "°C"
+                } else {
+                    "%"
+                }
+            )
+        }
     }
     pub fn tip(&self, cfg: &Config, now: u64) -> String {
         let suffix = match (self.kind, self.value()) {
@@ -489,11 +601,26 @@ impl Slot {
             _ if self.data.duty_only => " (%)",
             _ => "",
         };
-        let mut tip = format!("{}{}\n", self.label(cfg), suffix);
+        let numbers = if self.live() {
+            &self.data.detail
+        } else {
+            &self.reason
+        };
+        let budget = 124usize
+            .saturating_sub(numbers.encode_utf16().count())
+            .clamp(8, 42);
+        let caption = compact(
+            self.label(cfg),
+            budget.saturating_sub(suffix.encode_utf16().count()).max(4),
+        );
+        let mut tip = format!("{caption}{suffix}\n");
         if self.waiting {
             tip.push_str("Ожидание опроса. ");
         }
         if !self.live() {
+            if !self.answered && self.required(cfg) {
+                tip.push_str("Ожидание первого ответа. ");
+            }
             tip.push_str(&self.reason);
             if !self.previous.is_empty() {
                 tip.push_str(&format!(
@@ -504,7 +631,17 @@ impl Slot {
             return tip;
         }
         tip.push_str(&self.data.detail);
-        if self.space >= Warning {
+        if self.kind.fan() {
+            match name(&self.settings(cfg)["Stall"]) {
+                Some("zero-ok") => tip.push_str(" · остановка при нулевом задании разрешена"),
+                Some("off") => tip.push_str(" · тревога по остановке выключена"),
+                _ => {}
+            }
+        }
+        if let Some((w, c)) = self.data.limits {
+            tip.push_str(&format!(" · порог накопителя {w}/{c} °C"));
+        }
+        if self.space >= Warning && self.severity > self.data.severity {
             tip.push_str(" · порог остатка в ГБ");
         }
         if self.health.contains(&true) {
@@ -553,8 +690,9 @@ impl Slot {
     pub fn required(&self, cfg: &Config) -> bool {
         flag(&self.settings(cfg)["Required"], false)
     }
-    fn score(&self, cfg: &Config) -> Option<f64> {
+    pub fn score(&self, cfg: &Config) -> Option<f64> {
         if !self.live()
+            || self.waiting && self.level < Warning
             || !self.alerts(cfg)
             || self.data.duty_only
             || (self.kind == Battery && self.power.battery == Some(false))
@@ -564,52 +702,71 @@ impl Slot {
         self.severity.map(|s| Alarm::score(s, self.limits(cfg)))
     }
 
-    fn set_power(&mut self, cfg: &Config, events: &mut Vec<Event>) -> bool {
-        let Some(p) = &self.data.power else {
-            return false;
-        };
-        let mut reported = false;
+    fn set_power(&mut self, stamp: &str) {
+        let Some(p) = &self.data.power else { return };
         if self.kind == Battery {
             self.power = p.clone();
-            return false;
+            return;
         }
-        if self.notify(cfg) {
-            for (prev, next, on, off, level) in [
-                (
-                    self.power.battery,
-                    p.battery,
-                    "ИБП перешёл на батарею",
-                    "Питание ИБП восстановлено",
-                    Critical,
-                ),
-                (
-                    self.power.bypass,
-                    p.bypass,
-                    "ИБП работает через байпас",
-                    "ИБП вышел из байпаса",
-                    Warning,
-                ),
-                (
-                    self.power.replace,
-                    p.replace,
-                    "ИБП просит заменить батарею",
-                    "Замена батареи ИБП больше не требуется",
-                    Warning,
-                ),
-            ] {
-                if let Some(active) = next
-                    && (active && prev != Some(true) || !active && prev == Some(true))
-                {
-                    reported |= active && level == Critical;
-                    events.push(Event {
-                        text: if active { on } else { off }.into(),
-                        level: if active { level } else { Normal },
-                    });
-                }
+        let mut changes = vec![];
+        for (prev, next, on, off) in [
+            (
+                self.power.battery,
+                p.battery,
+                "ИБП работает от батареи",
+                "Питание ИБП восстановлено",
+            ),
+            (
+                self.power.bypass,
+                p.bypass,
+                "ИБП работает через байпас",
+                "ИБП вышел из байпаса",
+            ),
+            (
+                self.power.replace,
+                p.replace,
+                "ИБП просит заменить батарею",
+                "Замена батареи ИБП больше не требуется",
+            ),
+        ] {
+            if next == Some(true) && prev != Some(true) {
+                changes.push(on);
+            }
+            if next == Some(false) && prev == Some(true) {
+                changes.push(off);
+            }
+        }
+        if p.battery.is_none() && self.power.battery == Some(true) {
+            self.data.detail.push_str(" · возврат сети не подтверждён");
+        }
+        for (i, (prev, next, label)) in [
+            (self.power.bypass, p.bypass, "байпас"),
+            (self.power.replace, p.replace, "замена батареи"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if next.is_some() {
+                self.confirmed_at[i] = stamp.to_owned();
+            } else if prev == Some(true) {
+                self.data
+                    .detail
+                    .push_str(&format!(" · {label} по данным {}", self.confirmed_at[i]));
             }
         }
         if let Some(m) = p.minutes {
             self.short = m < 5. || self.short && m < 5.5;
+            if self.short {
+                self.data.detail.push_str(if m < 5. {
+                    " · запас меньше 5 мин"
+                } else {
+                    " · тревога до 5,5 мин"
+                });
+            }
+        } else if self.short {
+            self.data
+                .detail
+                .push_str(" · запас неизвестен, восстановление не подтверждено");
         }
         self.power = Power {
             battery: p.battery.or(self.power.battery),
@@ -618,7 +775,7 @@ impl Slot {
             minutes: p.minutes.or(self.power.minutes),
             degraded: p.degraded,
         };
-        reported
+        self.state_message = changes.join(". ");
     }
 
     fn evaluate(&mut self, cfg: &Config) -> Alarm {
@@ -655,20 +812,19 @@ impl Slot {
             {
                 extra = Warning;
             }
-            if self.power.battery.is_some()
-                || self
-                    .data
-                    .power
-                    .as_ref()
-                    .is_some_and(|p| p.minutes.is_some() || p.replace.is_some())
-            {
-                sev = sev.or(Some(0.));
-            }
         }
         if self.health.contains(&true) {
             sev = Some(1e9);
         }
+        self.unknown_bandwidth = self.kind == Net && sev.is_none() && data.value.is_some();
+        if self.unknown_bandwidth {
+            self.severity = None;
+            return Unknown;
+        }
         self.percent = self.percent.level_of(sev, (warn, crit), alerts);
+        if self.kind == Ups && self.power.battery == Some(true) {
+            sev = Some(100.);
+        }
         if extra >= Warning {
             sev = Some(
                 sev.unwrap_or_default()
@@ -685,18 +841,14 @@ impl Slot {
         self.percent.max(extra)
     }
 
-    fn record(
-        &mut self,
-        data: Reading,
-        now: u64,
-        stamp: &str,
-        cfg: &Config,
-        events: &mut Vec<Event>,
-    ) {
+    fn record(&mut self, mut data: Reading, now: u64, stamp: &str, cfg: &Config) {
         self.waiting = false;
         if data.kind == GpuFan {
             if data.duty_only && self.has_rpm {
-                self.fade("Тахометр перестал отвечать", cfg, events);
+                self.fade(&format!(
+                    "Пропали обороты, контроль остановки недоступен. {}",
+                    data.detail
+                ));
                 return;
             }
             if !data.duty_only && data.value.is_some() {
@@ -706,42 +858,37 @@ impl Slot {
         if data.duty_only != self.data.duty_only {
             self.stats.clear();
         }
-        for (old, new) in self.health.iter_mut().zip(data.health) {
-            if let Some(v) = new {
-                *old = v;
+        for (i, new) in data.health.iter().enumerate() {
+            if let Some(active) = new {
+                self.health[i] = *active;
+                self.alarm_at[i] = stamp.to_owned();
             } else if data.kind == Disk && data.key.contains("@unknown#") {
-                *old = false;
+                self.health[i] = false;
+            } else if self.health[i] {
+                let what = if data.kind == Raid {
+                    "SMART"
+                } else if i == 0 {
+                    "износ ≥95%"
+                } else {
+                    "резерв <10%"
+                };
+                data.detail
+                    .push_str(&format!(" · {what} по данным {}", self.alarm_at[i]));
             }
         }
         self.data = data;
-        let reported = self.set_power(cfg, events);
+        self.set_power(stamp);
         let level = self.evaluate(cfg);
         if level == Dead {
             let why = if self.data.detail.is_empty() {
-                "Нет показаний"
+                "Нет показаний".into()
             } else {
-                &self.data.detail
-            }
-            .to_owned();
-            self.fade(&why, cfg, events);
+                self.data.detail.clone()
+            };
+            self.fade(&why);
             return;
         }
-        if self.level == Dead && self.answered && self.required(cfg) {
-            events.push(Event {
-                text: format!("{} · данные снова есть", self.label(cfg)),
-                level: Normal,
-            });
-        }
         self.level = level;
-        if level == Critical && self.previous_alarm != Critical && !reported && self.notify(cfg) {
-            events.push(Event {
-                text: format!("{} · {}", self.label(cfg), self.data.detail),
-                level,
-            });
-        }
-        if self.severity.is_some() {
-            self.previous_alarm = level;
-        }
         self.answered = true;
         self.seen = now;
         self.measured = stamp.into();
@@ -762,17 +909,84 @@ impl Slot {
             self.stats.push_back((now, v));
         }
     }
-    fn fade(&mut self, why: &str, cfg: &Config, events: &mut Vec<Event>) {
-        if self.live() && self.required(cfg) {
-            events.push(Event {
-                text: format!("{} · данные пропали. {why}", self.label(cfg)),
-                level: Warning,
-            });
-        }
+    fn fade(&mut self, why: &str) {
         self.level = Dead;
+        self.unknown_bandwidth = false;
         self.waiting = false;
         self.reason = why.into();
         self.severity = None;
+    }
+    // Preserve the last assessed level through gaps in link speed. An unknown
+    // percentage with valid traffic is neither a loss nor a fresh alarm.
+    fn transition(
+        &mut self,
+        cfg: &Config,
+        now: u64,
+        stamp: &str,
+        history: &mut VecDeque<Transition>,
+        events: &mut Vec<Event>,
+        dedup: bool,
+    ) -> bool {
+        let before = self.previous_alarm;
+        let after = self.level;
+        let state = std::mem::take(&mut self.state_message);
+        if after == Unknown {
+            return false;
+        }
+        if !self.answered && after == Dead {
+            return false;
+        }
+        self.previous_alarm = after;
+        let required = self.required(cfg);
+        if before != after && (before != Unknown || after >= Warning) {
+            history.push_front(Transition {
+                when: now,
+                kind: self.kind,
+                number: self.number,
+                before,
+                after,
+                required,
+                local: format!(
+                    "{stamp} · {} · {} → {} ({})",
+                    self.label(cfg),
+                    before.label(),
+                    after.label(),
+                    self.text()
+                ),
+            });
+            history.truncate(50);
+        }
+        let red = after == Critical && before != Critical;
+        let (tag, message) = if required && before >= Normal && after == Dead {
+            ("source-lost", format!("данные пропали. {}", self.reason))
+        } else if required && before == Dead && after >= Normal {
+            (
+                "source-returned",
+                format!("данные снова есть. {state} {}", self.data.detail),
+            )
+        } else if !self.notify(cfg) || dedup {
+            return false;
+        } else if !state.is_empty() {
+            ("ups-state", format!("{state}. {}", self.data.detail))
+        } else if red {
+            ("critical", self.data.detail.clone())
+        } else {
+            return false;
+        };
+        let caption = compact(self.label(cfg), 54);
+        let critical = after == Critical
+            || tag == "ups-state"
+                && self
+                    .data
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.battery == Some(true));
+        events.push(Event {
+            tag,
+            text: compact(&format!("{caption} · {message}"), 255),
+            level: if critical { Critical } else { Warning },
+        });
+        true
     }
 }
 
@@ -780,8 +994,16 @@ impl Slot {
 pub struct Monitor {
     pub slots: Vec<Slot>,
     pub events: Vec<Event>,
-    pub history: VecDeque<String>,
+    pub history: VecDeque<Transition>,
     pub missed: usize,
+    pub lost: usize,
+    pub idle: bool,
+    pub ensured: Option<String>,
+    resumed: u64,
+    numbers: HashMap<Kind, usize>,
+    spinning: HashSet<String>,
+    pub no_link: HashSet<String>,
+    pub failures: HashMap<Source, String>,
     pool: GuidPool,
 }
 
@@ -797,15 +1019,30 @@ impl Monitor {
         }
         let suffix = self.pool.assign(cfg, kind, key);
         cfg.init_icon(&id, suffix);
-        self.slots.push(Slot::new(data, suffix, now));
+        let number = self.numbers.entry(kind).or_default();
+        *number += 1;
+        self.slots.push(Slot::new(data, suffix, now, *number));
         self.slots.len() - 1
     }
     pub fn reload(&mut self, cfg: &mut Config) {
         self.pool = GuidPool::default();
         for s in &self.slots {
-            self.pool.remember(cfg, s.kind, &s.data.key);
+            if let Some(old) = &s.data.old_key {
+                cfg.migrate(&format!("{}.{}", s.kind.id(), old), &s.id);
+            }
+        }
+        for s in &self.slots {
+            if s.suffix.is_some() || s.live() {
+                self.pool.remember(cfg, s.kind, &s.data.key);
+            }
         }
         for s in &mut self.slots {
+            if s.suffix.is_none() && !s.live() {
+                continue;
+            }
+            if s.kind == Disk && s.answered {
+                cfg.disk_limits(&s.id, s.data.limits);
+            }
             s.suffix = self.pool.assign(cfg, s.kind, &s.data.key);
             if s.live() && s.kind != Worst {
                 s.level = s.evaluate(cfg);
@@ -824,6 +1061,9 @@ impl Monitor {
             .collect();
         for id in required {
             if let Some((kind, key)) = Kind::split(&id) {
+                if kind.legacy(key) {
+                    continue;
+                }
                 let i = self.ensure(cfg, kind, key, now);
                 if self.slots[i].level == Unknown {
                     self.slots[i].reason = "Ожидание первого ответа".into();
@@ -834,11 +1074,14 @@ impl Monitor {
     pub fn apply(
         &mut self,
         source: Source,
-        rows: Vec<Reading>,
+        mut rows: Vec<Reading>,
         now: u64,
         stamp: &str,
         cfg: &mut Config,
     ) {
+        if source == Source::Space && rows.len() > Free.pool().len() {
+            rows.sort_by_key(|r| !flag(&cfg.doc["Icons"][r.id()]["Required"], false));
+        }
         for row in &rows {
             self.pool.remember(cfg, row.kind, &row.key);
         }
@@ -847,45 +1090,68 @@ impl Monitor {
             if let Some(old) = &row.old_key {
                 cfg.migrate(&format!("{}.{}", row.kind.id(), old), &row.id());
             }
+            if row.kind == Fan {
+                if row.value.is_some_and(|rpm| rpm > 0.) {
+                    self.spinning.insert(row.key.clone());
+                }
+                if !self.spinning.contains(&row.key)
+                    && !flag(&cfg.doc["Icons"][row.id()]["Required"], false)
+                {
+                    continue;
+                }
+            }
+            if row.kind == Disk {
+                cfg.disk_limits(&row.id(), row.limits);
+            }
             let i = self.ensure(cfg, row.kind, &row.key, now);
             let slot = &mut self.slots[i];
             if slot.suffix.is_none() {
                 slot.suffix = self.pool.assign(cfg, row.kind, &row.key);
             }
-            let prior = slot.level;
-            slot.record(row, now, stamp, cfg, &mut self.events);
-            if slot.level != prior && (prior != Unknown || slot.level >= Warning) {
-                self.history.push_front(format!(
-                    "{stamp} · {} · {} → {}",
-                    slot.label(cfg),
-                    prior.label(),
-                    slot.level.label()
-                ));
-                self.history.truncate(50);
-            }
+            slot.record(row, now, stamp, cfg);
             seen.push(i);
+        }
+        if source == Source::Disk {
+            let labels: Vec<_> = seen
+                .iter()
+                .map(|&i| self.slots[i].data.label.to_lowercase())
+                .collect();
+            for (&i, label) in seen.iter().zip(&labels) {
+                if labels.iter().filter(|other| *other == label).count() > 1 {
+                    let slot = &mut self.slots[i];
+                    let which = slot
+                        .suffix
+                        .map_or_else(|| "без значка".into(), |n| format!("диск №{}", n - 0x10));
+                    slot.data.label.push_str(&format!(" · {which}"));
+                }
+            }
         }
         for (i, s) in self.slots.iter_mut().enumerate() {
             if s.kind.source() == source && !seen.contains(&i) {
-                if s.live() {
-                    self.history
-                        .push_front(format!("{stamp} · {} · нет данных", s.label(cfg)));
-                    self.history.truncate(50);
-                }
-                s.fade(
-                    match s.kind {
-                        Ups => "Нет ответа от ИБП",
-                        Net => "Адаптер недоступен или нет линка",
-                        CpuTemp | Fan => "Датчик недоступен, проверьте драйвер и права",
-                        _ => "Источник не ответил",
-                    },
-                    cfg,
-                    &mut self.events,
-                );
+                let reason = match s.kind {
+                    Net if self.no_link.contains(&s.data.key) => "Нет линка, проверьте подключение",
+                    Net => "Адаптер пропал из системы",
+                    Volume => "Том отсутствует в счётчиках PDH",
+                    Battery => "Батарея не обнаружена",
+                    _ => self
+                        .failures
+                        .get(&source)
+                        .map(String::as_str)
+                        .unwrap_or(match s.kind {
+                            Ups => "Нет ответа от ИБП",
+                            CpuTemp | Fan => "Датчик недоступен, проверьте драйвер и права",
+                            Disk => "Диск не отдал температуру",
+                            Raid => "Диск за RAID не отвечает",
+                            GpuFan => "Нет показаний вентилятора GPU",
+                            _ => "Источник не ответил",
+                        }),
+                };
+                s.fade(reason);
             }
         }
     }
-    pub fn sleep(&mut self, gap: u64) {
+    pub fn sleep(&mut self, gap: u64, now: u64) {
+        self.resumed = now;
         for s in &mut self.slots {
             s.seen += gap;
             if s.kind.source().period() != 0 {
@@ -897,9 +1163,13 @@ impl Monitor {
         for s in &mut self.slots {
             if s.kind != Worst
                 && (s.level != Dead || s.waiting)
-                && now.saturating_sub(s.seen) > s.kind.source().max_age(tick)
+                && now.saturating_sub(if s.waiting { self.resumed } else { s.seen })
+                    > s.kind.source().max_age(tick)
             {
-                s.fade("Данные устарели, опрос не завершён", cfg, &mut self.events);
+                s.fade(&format!(
+                    "Опрос не завершён, данные устарели на {} с",
+                    now.saturating_sub(s.seen) / 1000
+                ));
             }
         }
         let mut remaining = carriers.len();
@@ -926,27 +1196,72 @@ impl Monitor {
             .iter()
             .filter(|s| s.kind != Worst && s.required(cfg) && !s.live() && !s.waiting)
             .count();
-        let top = self
-            .slots
-            .iter()
-            .filter_map(|s| s.score(cfg).map(|score| (s, score)))
-            .max_by(|(a, x), (b, y)| a.level.cmp(&b.level).then(x.total_cmp(y)));
+        let mut alarms = 0;
+        let mut uncertain = missing > 0;
+        let mut top = None;
+        let mut best_level = Dead;
+        let mut best_score = -1.;
+        let mut dedup = false;
+        for s in &mut self.slots {
+            if s.kind == Worst {
+                continue;
+            }
+            let was = s.previous_alarm;
+            if self.idle && s.level != was {
+                self.missed += usize::from(s.level == Critical);
+                self.lost += usize::from(s.level == Dead && was >= Normal && s.required(cfg));
+            }
+            let notified =
+                s.transition(cfg, now, stamp, &mut self.history, &mut self.events, false);
+            if s.unknown_bandwidth && s.alerts(cfg) {
+                uncertain = true;
+            }
+            let Some(v) = s.score(cfg) else { continue };
+            if s.level >= Warning {
+                alarms += 1;
+            }
+            if s.level > best_level || s.level == best_level && v > best_score {
+                best_level = s.level;
+                best_score = v;
+                dedup = notified || was == Critical;
+                top = Some(&*s);
+            }
+        }
         let (level, score, mut detail) = match top {
-            Some((s, v)) => (
-                s.level,
-                Some(v),
-                format!(
-                    "{} · {} {} · {}",
-                    s.label(cfg),
-                    s.value()
-                        .map(|n| format!("{n:.1}"))
-                        .unwrap_or_else(|| "—".into()),
-                    s.unit(),
+            Some(s) => {
+                let caption = compact(s.label(cfg), 36);
+                let mut title = format!(
+                    "{caption} · {:.0} усл. ед. · {}",
+                    best_score.round(),
                     s.level.label()
-                ),
-            ),
+                );
+                if s.kind == Ups
+                    && s.data.power.as_ref().is_some_and(|p| {
+                        s.power.battery == Some(true) && p.battery.is_none()
+                            || s.short && p.minutes.is_none()
+                    })
+                {
+                    title.push_str(" · ИБП дал неполный ответ");
+                }
+                (s.level, Some(best_score), title)
+            }
             None => (Dead, None, "Нет оценённых источников".into()),
         };
+        let cause = if level == Critical && !dedup {
+            top.map(|s| s.data.detail.clone())
+        } else {
+            None
+        };
+        if alarms > 1 {
+            detail.push_str(&format!(" · ещё тревог {}", alarms - 1));
+        }
+        if self
+            .slots
+            .iter()
+            .any(|s| s.unknown_bandwidth && s.alerts(cfg))
+        {
+            detail.push_str(" · полоса неизвестна");
+        }
         let waiting = self
             .slots
             .iter()
@@ -959,30 +1274,39 @@ impl Monitor {
         }
         let i = self.ensure(cfg, Worst, "", now);
         let worst = &mut self.slots[i];
-        if level == Critical
-            && worst.previous_alarm != Critical
-            && worst.notify(cfg)
-            && !self.events.iter().any(|e| e.level == Critical)
-        {
-            self.events.push(Event {
-                level,
-                text: detail.clone(),
-            });
-        }
+        worst.uncertain = uncertain;
+        let level = if level >= Normal && !flag(&worst.settings(cfg)["Alerts"], true) {
+            Normal
+        } else {
+            level
+        };
         if level >= Normal {
             worst.data = Reading::new(Worst, "", score);
             worst.waiting = waiting;
             worst.data.detail = format!("{detail}\n78 · предупреждение, 100 · тревога");
             worst.severity = score;
             worst.level = level;
-            worst.previous_alarm = level;
+            worst.answered = true;
             worst.seen = now;
             worst.measured = stamp.into();
         } else {
-            worst.fade(&detail, cfg, &mut self.events);
+            worst.fade(&detail);
         }
-        if !self.slots.iter().any(|s| s.enabled(cfg)) {
-            cfg.doc["Icons"]["worst"]["Enabled"] = true.into();
+        if worst.transition(cfg, now, stamp, &mut self.history, &mut self.events, dedup)
+            && let Some(cause) = cause
+            && let Some(event) = self.events.last_mut()
+        {
+            event.text = compact(&format!("{} · {cause}", event.text), 255);
+        }
+        if !self.slots.iter().any(|s| s.enabled(cfg))
+            && let Some(first) = self
+                .slots
+                .iter()
+                .find(|s| s.suffix.is_some_and(|id| carriers.contains(&id)))
+                .or_else(|| self.slots.iter().find(|s| s.suffix.is_some()))
+        {
+            cfg.ensure_enabled(&first.id);
+            self.ensured = Some(first.label(cfg).to_owned());
         }
     }
 }

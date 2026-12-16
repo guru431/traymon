@@ -33,6 +33,352 @@ fn update(m: &mut Monitor, c: &mut Config, at: u64, row: Reading) {
 }
 
 #[test]
+fn a_threshold_edit_neither_enables_paused_alerts_nor_overwrites_the_other_threshold() {
+    let path = Settings::new("edited_threshold");
+    path.write(r#"{"Icons":{"cpu":{"Alerts":false,"Crit":80}}}"#);
+    let mut c = path.open();
+    path.write(r#"{"Icons":{"cpu":{"Alerts":false,"Crit":76}}}"#);
+    assert!(
+        c.commit_checked("cpu", &[("Warn", json!(79))], false, Some(Cpu.defaults()))
+            .is_err()
+    );
+    c.commit_checked("cpu", &[("Warn", json!(65))], false, Some(Cpu.defaults()))
+        .unwrap();
+    let c = path.open();
+    assert_eq!(
+        c.doc["Icons"]["cpu"],
+        json!({"Warn":65,"Crit":76,"Alerts":false})
+    );
+}
+#[test]
+fn incompatible_local_assignments_lose_to_restored_settings() {
+    let path = Settings::new("rebind");
+    path.write("{");
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    update(&mut m, &mut c, 0, Reading::new(Net, "first", Some(1.)));
+    let guid = format!("{}08", config::GUID_PREFIX).to_uppercase();
+    path.write(&json!({"Icons":{},"Slots":{"net":{"second":guid}}}).to_string());
+    assert!(c.poll().unwrap());
+    assert!(c.doc["Slots"]["net"]["first"].is_null());
+    m.reload(&mut c);
+    assert_eq!(m.slot("net.first").unwrap().suffix, Some(0x51));
+}
+#[test]
+fn long_network_name_leaves_space_for_direction_and_link_in_tray() {
+    let path = Settings::new("network_tip");
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    c.doc["Icons"]["net.LAN"] = json!({"Label":"я".repeat(200)});
+    let row = perf::network(&json!({}), "LAN", 700., 200., 10000.).unwrap();
+    update(&mut m, &mut c, 0, row);
+    let s = m.slot("net.LAN").unwrap();
+    assert!(
+        s.tip(&c, 0)
+            .chars()
+            .take(127)
+            .collect::<String>()
+            .contains("от 10000 Мбит/с")
+    );
+    m.no_link.insert("LAN".into());
+    m.apply(Source::Io, vec![], 6000, "t", &mut c);
+    assert!(m.slot("net.LAN").unwrap().reason.contains("линка"));
+    m.no_link.clear();
+    m.apply(Source::Io, vec![], 12000, "t", &mut c);
+    assert!(m.slot("net.LAN").unwrap().reason.contains("пропал"));
+}
+#[test]
+fn no_menu_carrier_in_config_restores_and_persists_a_single_icon() {
+    let path = Settings::new("nothing");
+    path.write(r#"{"Icons":{"cpu":{"Enabled":false},"worst":{"Enabled":false}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    update(&mut m, &mut c, 0, Reading::new(Cpu, "", Some(17.)));
+    c.save(false).unwrap();
+    assert!(m.ensured.take().is_some());
+    let mut c = path.open();
+    assert!(m.slot("cpu").unwrap().enabled(&c));
+    assert!(!m.slot("worst").unwrap().enabled(&c));
+    m.finish(2000, 2000, "t", &mut c, &[1]);
+    assert!(m.ensured.is_none());
+}
+#[test]
+fn startup_alone_sets_aside_bad_file_and_preserves_backup() {
+    let path = Settings::new("repair");
+    let backup = path.0.with_extension("json.bad");
+    path.write("{bad");
+    assert!(path.open().error && !backup.exists());
+    let mut c = Config::startup(path.0.clone());
+    assert!(c.error && c.moved_bad && !path.0.exists());
+    c.save(true).unwrap();
+    path.write("{truncated");
+    let mut c = Config::startup(path.0.clone());
+    assert!(c.error && !c.moved_bad && path.0.exists());
+    assert!(c.commit("ram", &[("Enabled", false.into())], true).is_err());
+    assert_eq!(c.doc["Icons"]["ram"]["Enabled"], false);
+    assert!(c.save(false).is_err());
+    assert_eq!(std::fs::read_to_string(&path.0).unwrap(), "{truncated");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{bad");
+    std::fs::remove_file(backup).unwrap();
+}
+#[test]
+fn missing_required_data_and_held_threshold_are_visible_in_summary() {
+    let path = Settings::new("summary");
+    path.write(r#"{"Icons":{"worst":{"Label":"Сервер"},"free.C:":{"Required":true},"cpu":{"Label":"Особо важный процессор"}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    m.required(&mut c, 0);
+    update(&mut m, &mut c, 0, Reading::new(Cpu, "", Some(35.)));
+    let worst = m.slot("worst").unwrap();
+    assert_eq!(worst.text(), "?");
+    assert!(worst.tip(&c, 0).starts_with("Сервер"));
+    assert!(worst.tip(&c, 0).contains("Нет данных"));
+    update(&mut m, &mut c, 2000, Reading::new(Cpu, "", Some(85.)));
+    update(&mut m, &mut c, 4000, Reading::new(Cpu, "", Some(83.)));
+    assert_eq!(m.slot("worst").unwrap().level, Critical);
+    assert!(m.slot("cpu").unwrap().release_hint(&c).contains("82.45"));
+}
+#[test]
+fn simultaneous_ups_states_and_required_return_have_one_event_each() {
+    let path = Settings::new("returned");
+    path.write(r#"{"Icons":{"ups":{"Required":true},"worst":{"NotifyOnCritical":true}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    let battery = || ups::reading([None, None, Some(3), None, None]).unwrap();
+    update(
+        &mut m,
+        &mut c,
+        0,
+        ups::reading([Some(20), None, Some(6), None, None]).unwrap(),
+    );
+    assert_eq!(m.events[0].level, Critical);
+    assert!(m.events[0].text.contains("байпас"));
+    m.apply(Source::Ups, vec![], 30000, "t", &mut c);
+    m.finish(30000, 2000, "t", &mut c, &[]);
+    update(&mut m, &mut c, 60000, battery());
+    assert_eq!(
+        m.events.iter().map(|e| e.tag).collect::<Vec<_>>(),
+        ["ups-state", "source-lost", "source-returned"]
+    );
+    assert!(log::rows(&m, "t").contains(";ups;;%;100.0;ok;"));
+    update(
+        &mut m,
+        &mut c,
+        90000,
+        ups::reading([Some(95), None, Some(11), None, None]).unwrap(),
+    );
+    assert_eq!(m.slot("ups").unwrap().level, Critical);
+    assert!(
+        m.slot("ups")
+            .unwrap()
+            .data
+            .detail
+            .contains("не подтверждён")
+    );
+    update(
+        &mut m,
+        &mut c,
+        120000,
+        ups::reading([Some(95), None, Some(2), None, None]).unwrap(),
+    );
+    assert_eq!(m.slot("ups").unwrap().level, Normal);
+    assert_eq!(m.events.len(), 4);
+}
+#[test]
+fn drive_limits_and_identity_survive_missing_nvme_data() {
+    let path = Settings::new("nvme");
+    path.write(r#"{"Icons":{"disk.NVMe X@S1":{"Crit":79}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    for (i, key) in ["s1", "s1", "s2"].into_iter().enumerate() {
+        let mut disk = Reading::new(Disk, key, Some(74.));
+        disk.label = "NVMe X".into();
+        disk.limits = Some((80., 85.));
+        let mut rows = vec![disk];
+        let wear = if i == 0 {
+            json!([{"Name":"x","WearPercent":97}])
+        } else {
+            json!([{"Name":"X","SparePercent":-1}])
+        };
+        hardware::merge(&mut rows, &wear);
+        update(&mut m, &mut c, i as u64 * 62000, rows.pop().unwrap());
+        if i == 1 {
+            assert!(
+                m.slot("disk.NVMe X@S1")
+                    .unwrap()
+                    .tip(&c, 62000)
+                    .contains("2026-01-02")
+            );
+        }
+        assert_eq!(
+            m.slot("worst").unwrap().level,
+            if i == 2 { Normal } else { Critical }
+        );
+    }
+    assert!(c.doc["Icons"]["disk.NVMe X@S1"]["Crit"].is_null());
+    assert!(!c.notes.is_empty());
+}
+#[test]
+fn one_lost_card_and_fan_channel_pairing() {
+    let mut reader = gpu::GpuReader::default();
+    let a = || Reading::new(Gpu, "aaaaaaaa", Some(10.));
+    let b = |value| Reading::new(Gpu, "bbbbbbbb", value);
+    assert!(!reader.needs_restart(&[a(), b(Some(12.))], 0));
+    for n in 1..=3 {
+        assert_eq!(reader.needs_restart(&[a(), b(None)], 4000 * n), n == 3);
+    }
+    assert!(!reader.needs_restart(&[a(), b(Some(12.))], 16000));
+    assert!(reader.needs_restart(&[a()], 20000));
+    assert_eq!(
+        gpu::fan_summary(&[(Some(0), Some(0)), (Some(1300), Some(48))]),
+        (Some(0), Some(48), false)
+    );
+    assert_eq!(
+        gpu::fan_summary(&[(Some(0), Some(8)), (None, Some(35))]),
+        (Some(0), Some(35), true)
+    );
+}
+#[test]
+fn required_volume_has_priority_and_overflow_can_still_raise_an_alarm() {
+    let path = Settings::new("overflow");
+    path.write(r#"{"Icons":{"free.Z:":{"Required":true}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    let rows = "ABCDEFGHZ"
+        .chars()
+        .map(|v| {
+            let mut row = Reading::new(Free, &format!("{v}:"), Some(1.));
+            row.severity = Some(if v == 'H' { 99. } else { 12. });
+            row
+        })
+        .collect();
+    m.apply(Source::Space, rows, 0, "t", &mut c);
+    m.finish(0, 2000, "t", &mut c, &[]);
+    assert!(m.slot("free.Z:").unwrap().suffix.is_some());
+    assert!(m.slot("free.H:").unwrap().suffix.is_none());
+    assert_eq!(m.slot("worst").unwrap().level, Critical);
+}
+#[test]
+fn idle_summary_counts_unsubscribed_alarms_once_and_not_the_summary() {
+    let path = Settings::new("locked");
+    path.write(r#"{"Icons":{"cpu":{"Required":true}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    m.idle = true;
+    update(&mut m, &mut c, 0, Reading::new(Cpu, "", Some(90.)));
+    update(&mut m, &mut c, 2000, Reading::new(Cpu, "", Some(90.)));
+    update(&mut m, &mut c, 4000, Reading::new(Cpu, "", None));
+    assert_eq!((m.missed, m.lost), (1, 1));
+    assert_eq!(m.events.len(), 1);
+    assert_eq!(m.events[0].tag, "source-lost");
+}
+#[test]
+fn auto_ink_maximizes_contrast_on_each_plate() {
+    for k in model::KINDS {
+        for state in [Normal, Warning, Critical, Dead] {
+            let bg = tray::plate(state, k.color());
+            let ratio = tray::contrast(bg, None);
+            assert!(ratio >= 4.5);
+            assert_eq!(
+                ratio,
+                tray::contrast(bg, Some(0)).max(tray::contrast(bg, Some(0xffffff)))
+            );
+        }
+    }
+}
+#[test]
+fn file_validation_keeps_good_values_and_explains_fallbacks() {
+    let path = Settings::new("validation");
+    path.write(
+        r#"{"TickMs":400,"Ups":{"Port":-1},"Log":{"MaxMb":9000},
+    "Tools":{"SmartctlScan":"--help"},"Icons":{
+    "cpu":{"Crit":50,"Label":"Процессор"},"free.C:":{"WarnGb":10,"CritGb":20},
+    "ram":{"Warn":1e400},"ups":{"Crit":120}}}"#,
+    );
+    let c = path.open();
+    assert!(!c.error);
+    assert_eq!(c.doc["Icons"]["cpu"]["Label"], "Процессор");
+    assert!(c.doc["Icons"]["cpu"]["Crit"].is_null());
+    assert!(c.doc["Icons"]["free.C:"]["CritGb"].is_null());
+    assert!(c.doc["Icons"]["ram"]["Warn"].is_null());
+    assert!(c.doc["Icons"]["ups"]["Crit"].is_null());
+    assert_eq!(c.doc["Tools"]["SmartctlScan"], "--scan-open -d csmi");
+    assert_eq!(c.doc["Ups"]["Port"], 161);
+    assert_eq!(c.doc["Log"]["MaxMb"], 32);
+    path.write(r#"{"Icons":{"ram":{"Warn":"NaN"}}}"#);
+    assert!(path.open().error);
+}
+#[test]
+fn summary_shows_uncertainty_without_repeating_a_network_alarm() {
+    let path = Settings::new("unknown");
+    path.write(
+        r#"{"Icons":{"net.a":{"NotifyOnCritical":true},"worst":{"NotifyOnCritical":true}}}"#,
+    );
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    update(&mut m, &mut c, 0, Reading::new(Cpu, "", Some(10.)));
+    assert_eq!(m.slot("worst").unwrap().text(), "ок");
+    for (i, pct) in [Some(95.), None, Some(95.)].into_iter().enumerate() {
+        let mut row = Reading::new(Net, "a", Some(100.));
+        row.severity = pct;
+        update(&mut m, &mut c, i as u64 * 6000, row);
+        if pct.is_none() {
+            assert_eq!(m.slot("worst").unwrap().text(), "?");
+        }
+    }
+    assert_eq!(m.events.len(), 1);
+}
+#[test]
+fn stopped_empty_headers_and_legacy_keys_do_not_claim_positions() {
+    let path = Settings::new("absent");
+    path.write(r#"{"Icons":{"fan.Old":{"Required":true},"disk.raid.0":{"Required":true},"gpu.0":{"Required":true},"disk.A":{"Required":true}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    m.required(&mut c, 0);
+    assert!(m.slots.is_empty());
+    update(
+        &mut m,
+        &mut c,
+        0,
+        Reading::new(Fan, "chip/unused", Some(0.)),
+    );
+    assert!(m.slot("fan.chip/unused").is_none());
+    update(
+        &mut m,
+        &mut c,
+        6000,
+        Reading::new(Fan, "chip/unused", Some(800.)),
+    );
+    update(
+        &mut m,
+        &mut c,
+        12000,
+        Reading::new(Fan, "chip/unused", Some(0.)),
+    );
+    assert_eq!(m.slot("fan.chip/unused").unwrap().level, Critical);
+}
+#[test]
+fn ups_needs_a_number_or_problem_and_combines_state_changes() {
+    let path = Settings::new("partial");
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    update(
+        &mut m,
+        &mut c,
+        0,
+        ups::reading([None, None, Some(2), None, Some(1)]).unwrap(),
+    );
+    assert_eq!(m.slot("ups").unwrap().level, Dead);
+    update(
+        &mut m,
+        &mut c,
+        30000,
+        ups::reading([Some(98), None, Some(6), None, Some(2)]).unwrap(),
+    );
+    assert_eq!(m.events.len(), 1);
+    assert!(m.events[0].text.contains("байпас") && m.events[0].text.contains("заменить"));
+}
+#[test]
 fn shared_hysteresis_drives_summary_and_suppresses_duplicate_alerts() {
     let path = Settings::new("hysteresis");
     path.write(r#"{"Icons":{"cpu":{"NotifyOnCritical":true},"worst":{"NotifyOnCritical":true}}}"#);
@@ -123,7 +469,7 @@ fn required_slots_handle_sleep_and_admit_only_confirmed_restoration() {
     update(&mut m, &mut c, 2000, present());
     assert!(m.events.is_empty());
     let day = 86400000;
-    m.sleep(day);
+    m.sleep(day, day + 2000);
     m.finish(day + 2000, 2000, "t", &mut c, &[]);
     let s = m.slot("net.ethernet").unwrap();
     assert!(s.waiting);
@@ -321,7 +667,7 @@ fn csv_escapes_names_and_uses_actual_level() {
     update(&mut m, &mut c, 1000, row);
     let rows = log::rows(&m, "t");
     assert!(rows.contains("t;\"net.x;\"\"y\";102.000;Мбит/с;;ok;"));
-    assert!(rows.contains("+03:00;0"));
+    assert!(rows.contains("+03:00;-2"));
 }
 
 #[test]
@@ -405,9 +751,12 @@ fn native_panels_share_values_and_public_output_excludes_private_data() {
     {
         let mut p = Panel::open(View::Diagnostics, &engine, &tray).unwrap();
         assert!(read(&p).contains("DeviceKey"));
+        engine.monitor.slots[0].data.value = Some(91.);
         p.command(12, &mut engine, &tray);
         let text = read(&p);
         assert!(text.contains("46.00"));
+        assert!(!text.contains("91.00 °C"));
+        engine.monitor.slots[0].data.value = Some(46.);
         for token in ["Hidden", "PrivateLabel", "DeviceKey", "DiagnosticOnly"] {
             assert!(!text.contains(token));
         }
@@ -429,5 +778,164 @@ fn native_panels_share_values_and_public_output_excludes_private_data() {
             55.5
         );
     }
+    {
+        let id = "disk.Hidden@DeviceKey";
+        engine
+            .cfg
+            .change(
+                id,
+                &[
+                    ("Color", json!("#ABCDEF")),
+                    ("Ink", json!("light")),
+                    ("Theme", json!("dark")),
+                ],
+            )
+            .unwrap();
+        let mut p = Panel::open(View::Appearance(id.into()), &engine, &tray).unwrap();
+        check_themed_menu(p.window);
+        use windows_sys::Win32::Graphics::Gdi::*;
+        for i in 0..48 {
+            let icon = p.send(200 + i, STM_GETICON, 0, 0) as HICON;
+            let mut info = ICONINFO::default();
+            let mut bmp = BITMAP::default();
+            unsafe {
+                assert_ne!(GetIconInfo(icon, &mut info), 0);
+                GetObjectW(
+                    info.hbmColor,
+                    size_of::<BITMAP>() as i32,
+                    (&mut bmp as *mut BITMAP).cast(),
+                );
+                DeleteObject(info.hbmColor);
+                DeleteObject(info.hbmMask);
+            }
+            assert_eq!(bmp.bmWidth, [16, 24, 32][(i % 12 / 4) as usize]);
+            assert_eq!(bmp.bmWidth, bmp.bmHeight);
+        }
+        p.command(23, &mut engine, &tray);
+        assert!(p.command(2, &mut engine, &tray));
+        assert_eq!(path.open().doc["Icons"][id]["Color"], "#ABCDEF");
+        drop(p);
+        let mut p = Panel::open(View::Appearance(id.into()), &engine, &tray).unwrap();
+        p.command(23, &mut engine, &tray);
+        engine
+            .cfg
+            .change(id, &[("Label", json!("Новая подпись"))])
+            .unwrap();
+        assert!(p.command(1, &mut engine, &tray));
+        let cfg = path.open();
+        assert_eq!(cfg.doc["Theme"], "dark");
+        assert_eq!(cfg.doc["Icons"][id]["Warn"], 55.5);
+        assert_eq!(cfg.doc["Icons"][id]["Label"], "Новая подпись");
+        assert!(cfg.doc["Icons"][id]["Color"].is_null());
+        assert!(cfg.doc["Icons"][id]["Ink"].is_null());
+        let mut panel = Panel::open(View::Appearance(id.into()), &engine, &tray).unwrap();
+        panel.send(21, CB_SETCURSEL, 1, 0);
+        panel.command(21, &mut engine, &tray);
+        assert!(panel.command(1, &mut engine, &tray));
+        assert_eq!(path.open().doc["Theme"], "light");
+    }
+    {
+        let mut p = Panel::open(View::Visibility, &engine, &tray).unwrap();
+        let n = p.send(100, LB_GETCOUNT, 0, 0);
+        assert_eq!(n, engine.monitor.slots.len() as isize);
+        let msg = MSG {
+            hwnd: unsafe { GetDlgItem(p.window, 100) },
+            message: WM_KEYDOWN,
+            wParam: 32,
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            let Some(Some(menu::Action::Toggle(id))) = p.visibility_input(&msg, &engine) else {
+                panic!("visibility action")
+            };
+            assert_eq!(id, "disk.Hidden@DeviceKey");
+            engine
+                .cfg
+                .change(&id, &[("Enabled", json!(enabled))])
+                .unwrap();
+            p.populate(&engine);
+            assert_eq!(p.send(100, LB_GETCOUNT, 0, 0), n);
+            assert_eq!(p.send(100, LB_GETCURSEL, 0, 0), 0);
+        }
+        let p = Panel::open(View::Uninstall, &engine, &tray).unwrap();
+        assert_eq!(p.send(panel::SETTINGS, BM_GETCHECK, 0, 0), 0);
+        let mut p = Panel::open(View::Ranked, &engine, &tray).unwrap();
+        assert!(read(&p).contains("По остроте состояния"));
+        p.command(27, &mut engine, &tray);
+        assert!(read(&p).contains("Диски"));
+    }
     assert_ne!(unsafe { UnregisterClassW(class.as_ptr(), wc.hInstance) }, 0);
+}
+
+// Exercise the menu callbacks on a memory bitmap without opening a popup on the desktop.
+fn check_themed_menu(window: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::{
+        Graphics::Gdi::*,
+        UI::{Controls::*, WindowsAndMessaging::*},
+    };
+    if !theme::begin_menu(window, Some("dark")) {
+        return;
+    } // Windows high contrast takes precedence.
+    unsafe {
+        let menu = CreatePopupMenu();
+        let text = "Оформление…";
+        assert_ne!(AppendMenuW(menu, MF_CHECKED, 1, wide(text).as_ptr()), 0);
+        theme::item(menu, text, true, false);
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA | MIIM_FTYPE,
+            ..Default::default()
+        };
+        assert_ne!(GetMenuItemInfoW(menu, 0, 1, &mut info), 0);
+        assert_ne!(info.fType & MFT_OWNERDRAW, 0);
+        let mut size = MEASUREITEMSTRUCT {
+            CtlType: ODT_MENU,
+            itemData: info.dwItemData,
+            ..Default::default()
+        };
+        assert_eq!(
+            SendMessageW(
+                window,
+                WM_MEASUREITEM,
+                0,
+                (&mut size as *mut MEASUREITEMSTRUCT) as isize
+            ),
+            1
+        );
+        assert!(size.itemWidth > 64 && size.itemHeight >= 28);
+        let dc = CreateCompatibleDC(null_mut());
+        let bitmap = CreateBitmap(
+            size.itemWidth as i32,
+            size.itemHeight as i32,
+            1,
+            32,
+            std::ptr::null(),
+        );
+        let old = SelectObject(dc, bitmap);
+        let mut item = DRAWITEMSTRUCT {
+            CtlType: ODT_MENU,
+            itemData: info.dwItemData,
+            hDC: dc,
+            ..Default::default()
+        };
+        item.rcItem.right = size.itemWidth as i32;
+        item.rcItem.bottom = size.itemHeight as i32;
+        for (state, color) in [(0, 0x202020), (ODS_SELECTED, 0x3c4b5f)] {
+            item.itemState = state;
+            assert_eq!(
+                SendMessageW(
+                    window,
+                    WM_DRAWITEM,
+                    0,
+                    (&item as *const DRAWITEMSTRUCT) as isize
+                ),
+                1
+            );
+            assert_eq!(GetPixel(dc, 0, 0), tray::rgb(color));
+        }
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        DestroyMenu(menu);
+    }
 }

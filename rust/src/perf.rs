@@ -15,6 +15,7 @@ pub struct Query {
     handle: PDH_HQUERY,
     counters: Vec<PDH_HCOUNTER>,
     buffer: Vec<u64>,
+    pub no_link: std::collections::HashSet<String>,
 }
 
 impl Drop for Query {
@@ -37,6 +38,7 @@ impl Query {
             handle,
             counters: Vec::new(),
             buffer: Vec::new(),
+            no_link: Default::default(),
         };
         for path in paths {
             q.add(path);
@@ -63,7 +65,12 @@ impl Query {
             q.counters.clear();
             q.add(PLAIN);
             q.collect();
-            (q, PLAIN)
+            let name = if q.counters[0].is_null() {
+                "none"
+            } else {
+                PLAIN
+            };
+            (q, name)
         } else {
             (q, HYPER)
         }
@@ -138,6 +145,7 @@ impl Query {
         out
     }
     pub fn traffic(&mut self, net: &Value) -> Vec<Reading> {
+        self.no_link.clear();
         if !self.collect() {
             return vec![];
         }
@@ -161,9 +169,17 @@ impl Query {
             if let (Some(rx), Some(tx)) = (rate(&input), rate(&output)) {
                 if let Some(row) = network(net, key, rx, tx, link) {
                     rows.push(row);
+                } else {
+                    self.no_link.insert(key.to_owned());
                 }
-            } else if link > 0. {
-                rows.push(Reading::new(Net, key, None));
+            } else {
+                let mut row = Reading::new(Net, key, None);
+                row.detail = format!(
+                    "Неполные счётчики PDH · ↓ {} / ↑ {} Мбит/с",
+                    direction(rate(&input)),
+                    direction(rate(&output))
+                );
+                rows.push(row);
             }
         }
         let read = self.array(3);
@@ -176,16 +192,26 @@ impl Query {
             if let (Some(Some(r)), Some(Some(w))) = (read.get(key), written.get(key)) {
                 let (r, w) = (r / 1048576., w / 1048576.);
                 row.value = Some(r + w);
+                row.facts = vec![("чтение", r), ("запись", w)];
                 row.severity = Some(0.);
-                row.detail = format!("Чтение {r:.1} · запись {w:.1} МБ/с");
+                row.detail = format!("{:.1} МБ/с · чтение {r:.1} · запись {w:.1}", r + w);
+            } else {
+                let rate = |m: &BTreeMap<String, Option<f64>>| {
+                    direction(m.get(key).copied().flatten().map(|n| n / 1048576.))
+                };
+                row.detail = format!(
+                    "Неполные счётчики PDH · чтение {} / запись {} МБ/с",
+                    rate(&read),
+                    rate(&written)
+                );
             }
             rows.push(row);
         }
         rows
     }
-    pub fn top(&mut self) -> String {
+    pub fn top(&mut self) -> Vec<(String, f64)> {
         if !self.collect() {
-            return String::new();
+            return vec![];
         }
         let mut sums = BTreeMap::new();
         for (key, value) in self.array(0) {
@@ -200,13 +226,12 @@ impl Query {
         }
         let mut procs: Vec<_> = sums.into_iter().collect();
         procs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        procs.truncate(3);
         procs
-            .iter()
-            .take(3)
-            .map(|(n, v)| format!("{n} {v:.1}"))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
+}
+pub fn direction(v: Option<f64>) -> String {
+    v.map(|n| format!("{n:.1}")).unwrap_or_else(|| "—".into())
 }
 fn value(v: PDH_FMT_COUNTERVALUE) -> Option<f64> {
     if v.CStatus > 1 {
@@ -261,6 +286,10 @@ pub fn network(cfg: &Value, key: &str, rx: f64, tx: f64, link: f64) -> Option<Re
         .map(|p| p.1)
         .unwrap_or(link);
     let mut row = Reading::new(Net, key, Some(rx + tx));
+    row.facts = vec![("↓", rx), ("↑", tx)];
+    if link > 0. {
+        row.facts.push(("линк", link));
+    }
     row.severity = (link > 0.).then(|| 100. * rx.max(tx) / link);
     let utilization = row
         .severity

@@ -27,7 +27,7 @@ struct Background {
     hardware: Arc<Mutex<Provider>>,
     driver: bool,
     raid: Provider,
-    has_raid: bool,
+    tools: Value,
     ups: UpsReader,
     ups_cfg: Value,
     top: Option<Query>,
@@ -37,24 +37,37 @@ struct Background {
 struct ResultSet {
     source: Source,
     rows: Vec<Reading>,
-    top: String,
+    top: Vec<(String, f64)>,
     at: u64,
     elapsed: f64,
     started: u64,
     measured: String,
+    cycles: u64,
+    note: String,
+    blocked: bool,
+    answered: bool,
+}
+
+pub fn cycles() -> u64 {
+    let mut value = 0;
+    unsafe {
+        windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+            GetCurrentThread(),
+            &mut value,
+        );
+    }
+    value
 }
 
 impl Background {
     fn new(source: Source, hardware: Arc<Mutex<Provider>>, config: &Value) -> Self {
         let driver = flag(&config["Sensors"]["UseSensorDriver"], true)
             && folder().join("TrayMon.Provider.dll").is_file();
-        let has_raid =
-            name(&config["Tools"]["Smartctl"]).is_some() || folder().join("smartctl.exe").is_file();
         Self {
             source,
             hardware,
             driver,
-            has_raid,
+            tools: config["Tools"].clone(),
             raid: Provider::default(),
             ups: UpsReader::new(),
             ups_cfg: config["Ups"].clone(),
@@ -62,12 +75,30 @@ impl Background {
             prior: 0,
         }
     }
-    fn read(&mut self, refresh: bool) -> ResultSet {
+    fn read(&mut self, refresh: bool, period: u64) -> ResultSet {
         let start = Instant::now();
         let started = now();
-        let mut top = String::new();
+        let before = cycles();
+        let mut top = vec![];
+        let mut note = String::new();
+        let mut blocked = false;
         let rows = match self.source {
-            Slow if self.driver => self.hardware.lock().unwrap().slow(),
+            Slow if self.driver => {
+                let mut provider = self.hardware.lock().unwrap();
+                let rows = provider.slow();
+                note.clone_from(&provider.note);
+                blocked = provider.driver_blocked;
+                rows
+            }
+            Slow => {
+                note = if folder().join("TrayMon.Provider.dll").is_file() {
+                    "Драйвер выключен в настройках"
+                } else {
+                    "Не установлен TrayMon.Provider"
+                }
+                .into();
+                vec![]
+            }
             Space => hardware::space(),
             Disk => {
                 let mut disks = hardware::disks();
@@ -83,11 +114,27 @@ impl Background {
                 hardware::merge(&mut disks, &library);
                 disks
             }
-            Raid if self.has_raid => self.raid.raid(refresh),
-            Ups => self.ups.poll(&self.ups_cfg, refresh).into_iter().collect(),
+            Raid => {
+                let path = folder().join(name(&self.tools["Smartctl"]).unwrap_or("smartctl.exe"));
+                if path.is_file() {
+                    let rows = self.raid.raid(refresh, &self.tools);
+                    note = format!("{} · {}", path.display(), self.raid.note);
+                    rows
+                } else {
+                    note = format!("smartctl не найден · {}", path.display());
+                    vec![]
+                }
+            }
+            Ups => {
+                let row = self.ups.poll(&self.ups_cfg, refresh);
+                note.clone_from(&self.ups.note);
+                row.into_iter().collect()
+            }
             Top => {
                 let procs = self.top.get_or_insert_with(Query::process).top();
-                if self.prior == 0 || started.saturating_sub(self.prior) <= 60000 {
+                if self.prior == 0
+                    || started.saturating_sub(self.prior) <= Top.period().max(period) * 2
+                {
                     top = procs;
                 }
                 self.prior = started;
@@ -95,7 +142,17 @@ impl Background {
             }
             _ => vec![],
         };
+        let answered = match self.source {
+            Raid => !rows.is_empty() || self.raid.asleep > 0,
+            Top => !top.is_empty(),
+            Ups => !rows.is_empty(),
+            _ => rows.iter().any(|r| r.value.is_some()),
+        };
         ResultSet {
+            answered,
+            note,
+            blocked,
+            cycles: cycles().saturating_sub(before),
             source: self.source,
             rows,
             top,
@@ -109,7 +166,7 @@ impl Background {
 
 enum Reader {
     Here(Box<Background>),
-    Worker(mpsc::SyncSender<bool>),
+    Worker(mpsc::SyncSender<(bool, u64)>),
 }
 
 struct Task {
@@ -118,6 +175,9 @@ struct Task {
     busy: bool,
     due: u64,
     refresh: bool,
+    failures: u32,
+    retry: u64,
+    attempted: u64,
 }
 impl Task {
     fn new(
@@ -139,8 +199,8 @@ impl Task {
                     }
                 }
                 let mut b = Background::new(source, hardware, &config);
-                while let Ok(refresh) = rx.recv() {
-                    if send.send(b.read(refresh)).is_err() {
+                while let Ok((refresh, period)) = rx.recv() {
+                    if send.send(b.read(refresh, period)).is_err() {
                         break;
                     }
                 }
@@ -153,12 +213,20 @@ impl Task {
             busy: false,
             due: 0,
             refresh: false,
+            failures: 0,
+            retry: 0,
+            attempted: 0,
         }
     }
 }
 
 #[derive(Default)]
 pub struct Cost {
+    pub warm: f64,
+    pub total: f64,
+    pub cycles: u64,
+    pub success: u64,
+    pub note: String,
     pub cold: f64,
     pub last: f64,
     pub at: u64,
@@ -169,6 +237,9 @@ impl Cost {
     fn record(&mut self, elapsed: f64, at: u64, n: usize) {
         if self.count == 0 {
             self.cold = elapsed;
+        }
+        if self.count == 1 {
+            self.warm = elapsed;
         }
         self.last = elapsed;
         self.at = at;
@@ -183,6 +254,14 @@ pub fn ms(start: Instant) -> f64 {
 }
 
 pub struct Engine {
+    pub smartctl: bool,
+    pub started: u64,
+    pub total: f64,
+    pub driver_blocked: bool,
+    pub driver_enabled: bool,
+    pub csv: Arc<Mutex<crate::log::LogStatus>>,
+    pub event_error: String,
+    pub shell: (u64, u64, u64),
     pub monitor: Monitor,
     pub cfg: Config,
     pub tick: u64,
@@ -190,7 +269,7 @@ pub struct Engine {
     pub costs: HashMap<Source, Cost>,
     pub ticks: u64,
     pub duration: f64,
-    pub top: String,
+    pub top: Vec<(String, f64)>,
     pub note: String,
     pub errors: usize,
     cpu: Query,
@@ -207,7 +286,12 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(dry: bool, measure: bool) -> Self {
-        let mut cfg = Config::open(folder().join("TrayMon.json"));
+        let path = folder().join("TrayMon.json");
+        let mut cfg = if dry || measure {
+            Config::open(path)
+        } else {
+            Config::startup(path)
+        };
         let tick = tick_ms(&cfg.doc);
         let (cpu, counter) = Query::cpu();
         let provider = Arc::new(Mutex::new(Provider::default()));
@@ -220,6 +304,16 @@ impl Engine {
         monitor.required(&mut cfg, now());
         let net = cfg.doc["Net"].clone();
         Self {
+            smartctl: folder()
+                .join(name(&cfg.doc["Tools"]["Smartctl"]).unwrap_or("smartctl.exe"))
+                .is_file(),
+            started: now(),
+            total: 0.,
+            driver_blocked: false,
+            driver_enabled: flag(&cfg.doc["Sensors"]["UseSensorDriver"], true),
+            csv: Default::default(),
+            event_error: String::new(),
+            shell: Default::default(),
             cpu,
             counter,
             io: Query::io(),
@@ -237,7 +331,7 @@ impl Engine {
             costs: HashMap::new(),
             ticks: 0,
             duration: 0.,
-            top: String::new(),
+            top: vec![],
             note: String::new(),
             errors: 0,
             period: tick,
@@ -256,6 +350,10 @@ impl Engine {
                 }
             }
             Err(_) => {
+                if force {
+                    self.monitor.reload(&mut self.cfg);
+                    self.monitor.required(&mut self.cfg, now());
+                }
                 self.note =
                     "Не удалось перечитать TrayMon.json. Сохранены прежние настройки.".into()
             }
@@ -264,7 +362,10 @@ impl Engine {
     pub fn refresh(&mut self) {
         for task in &mut self.tasks {
             task.refresh = true;
+            task.retry = 0;
+            task.failures = 0;
         }
+        self.dispatch(now(), false);
     }
     fn accept(&mut self, result: ResultSet) {
         let ResultSet {
@@ -275,6 +376,10 @@ impl Engine {
             started,
             measured,
             top,
+            note,
+            blocked,
+            cycles,
+            answered,
         } = result;
         if let Some(task) = self.tasks.iter_mut().find(|t| t.source == source) {
             task.busy = false;
@@ -282,12 +387,36 @@ impl Engine {
         if started < self.resumed {
             return;
         }
-        let n = if source == Top {
-            usize::from(!top.is_empty())
+        if source == Slow {
+            self.driver_blocked = blocked;
+        }
+        if matches!(source, Ups | Raid)
+            && let Some(task) = self.tasks.iter_mut().find(|t| t.source == source)
+        {
+            if answered {
+                task.failures = 0;
+                task.retry = 0;
+            } else {
+                task.failures = task.failures.saturating_add(1);
+                if task.failures >= 5 {
+                    task.retry = at + 300000;
+                }
+            }
+        }
+        let n = if source == Top { top.len() } else { rows.len() };
+        let cost = self.costs.entry(source).or_default();
+        cost.record(elapsed, at, n);
+        cost.cycles += cycles;
+        cost.total += elapsed;
+        if answered {
+            cost.success = at;
+        }
+        if !answered && !note.is_empty() {
+            self.monitor.failures.insert(source, note.clone());
         } else {
-            rows.len()
-        };
-        self.costs.entry(source).or_default().record(elapsed, at, n);
+            self.monitor.failures.remove(&source);
+        }
+        cost.note = note;
         if source == Top {
             self.top = top;
         } else {
@@ -300,11 +429,15 @@ impl Engine {
         let start = Instant::now();
         let at = now();
         let gap = at.saturating_sub(self.prior);
-        let woke = self.prior != 0 && gap > self.period.max(period) * 2 + 30000;
+        let woke = self.prior != 0 && gap > self.tick.max(30000) * 2 + 30000;
         if woke {
-            self.monitor.sleep(gap);
+            self.monitor.sleep(gap, at);
             self.resumed = at;
-            self.refresh();
+            self.top.clear();
+            for task in &mut self.tasks {
+                task.due = 0;
+                task.retry = 0;
+            }
         }
         self.period = period;
         self.prior = at;
@@ -324,48 +457,35 @@ impl Engine {
                 continue;
             }
             let begin = Instant::now();
+            let before = cycles();
             let rows = match source {
                 Core => hardware::core(&mut self.cpu, at),
                 Gpu => self.gpu.poll(at),
                 Io => self.io.traffic(&self.net),
                 _ => unreachable!(),
             };
+            if source == Io {
+                self.monitor.no_link.clone_from(&self.io.no_link);
+            }
             self.accept(ResultSet {
+                cycles: cycles().saturating_sub(before),
+                blocked: false,
+                answered: rows.iter().any(|r| r.value.is_some()),
+                note: if source == Gpu && rows.is_empty() {
+                    "Нет карт NVIDIA или не удалось прочитать NVML".into()
+                } else {
+                    String::new()
+                },
                 source,
                 rows,
                 at,
                 started: at,
                 measured: stamp(),
-                top: String::new(),
+                top: vec![],
                 elapsed: ms(begin),
             });
         }
-        let busy_volumes = self.monitor.slots.iter().any(|s| {
-            s.kind == Kind::Volume && s.enabled(&self.cfg) && s.value().is_some_and(|v| v > 0.)
-        });
-        let mut completed = vec![];
-        for task in &mut self.tasks {
-            if task.busy || (!force && !task.refresh && at < task.due) {
-                continue;
-            }
-            if task.source == Top && !self.dry && !busy_volumes {
-                continue;
-            }
-            let refresh = std::mem::take(&mut task.refresh);
-            task.due = at + task.source.period();
-            match &mut task.reader {
-                Reader::Here(b) => completed.push(b.read(refresh)),
-                Reader::Worker(tx) => {
-                    task.busy = tx.try_send(refresh).is_ok();
-                    if !task.busy {
-                        self.errors += 1;
-                    }
-                }
-            }
-        }
-        for r in completed {
-            self.accept(r);
-        }
+        self.dispatch(at, force);
         if self
             .costs
             .get(&Top)
@@ -375,121 +495,426 @@ impl Engine {
         }
         self.monitor
             .finish(now(), period, &stamp(), &mut self.cfg, carriers);
-        if !self.dry && !self.measure && self.cfg.save(false).is_err() {
-            self.note = "Не удалось сохранить назначения значков в TrayMon.json.".into();
+        if self.ticks.is_multiple_of(15) || self.monitor.ensured.is_some() {
+            self.flush();
         }
         self.duration = ms(start);
+        self.total += self.duration;
+    }
+    pub fn flush(&mut self) {
+        if self.dry || self.measure {
+            return;
+        }
+        self.reload(false);
+        if let Err(e) = self.cfg.save(false) {
+            self.note = format!("Не удалось сохранить TrayMon.json · {e}");
+        }
+    }
+    fn dispatch(&mut self, at: u64, force: bool) {
+        let volumes = self.monitor.slots.iter().filter(|s| s.kind == Kind::Volume);
+        let busy_volumes = volumes.clone().any(|s| s.enabled(&self.cfg))
+            && volumes.filter_map(|s| s.value()).sum::<f64>() > 0.5;
+        let mut completed = vec![];
+        for task in &mut self.tasks {
+            if task.busy || (!task.refresh && (at < task.retry || !force && at < task.due)) {
+                continue;
+            }
+            if task.source == Top && !self.dry && !busy_volumes {
+                continue;
+            }
+            let refresh = std::mem::take(&mut task.refresh);
+            task.attempted = at;
+            task.due = at + task.source.period();
+            match &mut task.reader {
+                Reader::Here(b) => completed.push(b.read(refresh, self.period)),
+                Reader::Worker(tx) => {
+                    task.busy = tx.try_send((refresh, self.period)).is_ok();
+                    if !task.busy {
+                        self.errors += 1;
+                    }
+                }
+            }
+        }
+        for r in completed {
+            self.accept(r);
+        }
     }
     pub fn tip(&self, s: &crate::model::Slot) -> String {
         let mut text = s.tip(&self.cfg, now());
         if s.kind == Kind::Volume && !self.top.is_empty() {
-            text.push_str(&format!("\n{}", self.top));
+            text.push_str(&format!(
+                "\nВвод-вывод процессов (диск + сеть)\n{}",
+                self.top
+                    .iter()
+                    .map(|(name, v)| format!("{name} {v:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if s.kind == Kind::Cpu
             && let Some(t) = self.monitor.slot("cpu.temp").and_then(|s| s.value())
         {
-            text.push_str(&format!(" · {} °C", t.round()));
+            let end = text.find("\n5 мин").unwrap_or(text.len());
+            text.insert_str(end, &format!(" · температура {} °C", t.round()));
         }
         text
     }
-    pub fn diagnostics(&self) -> String {
-        let mut s = format!(
-            "Счётчик CPU · {}\r\nТиков {} · последний {:.2} мс · ошибок {}\r\n{}\r\n",
-            self.counter, self.ticks, self.duration, self.errors, self.note
-        );
-        let provider = if !folder().join("TrayMon.Provider.dll").is_file() {
-            "автономная сборка. Температура CPU, вентиляторы платы, износ NVMe и RAID недоступны"
-        } else if !flag(&self.cfg.doc["Sensors"]["UseSensorDriver"], true) {
-            "драйвер датчиков выключен в настройках"
-        } else if !crate::elevated() {
-            "нет прав администратора для чтения датчиков платы"
+    fn driver(&self) -> &'static str {
+        if !self.driver_enabled {
+            "выключен в настройках"
+        } else if !folder().join("TrayMon.Provider.dll").is_file() {
+            "модуль не установлен"
+        } else if self.driver_blocked {
+            "заблокирован"
         } else if self.costs.get(&Slow).is_some_and(|c| c.answers == 0) {
-            "нет ответа. Проверьте установку .NET и доступ к драйверу"
+            "нет ответа от модуля"
+        } else if !crate::elevated() {
+            "недостаточно прав"
+        } else if !self.costs.contains_key(&Slow) {
+            "ожидание опроса"
         } else {
-            "установлен"
-        };
-        s.push_str(&format!("Модуль датчиков · {provider}\r\n"));
-        let time = now();
-        for src in SOURCES {
-            let busy = self.tasks.iter().any(|t| t.source == src && t.busy);
-            if let Some(c) = self.costs.get(&src) {
-                s.push_str(&format!(
-                    "{} · {:.2} мс · {} ответов · {} с назад{}\r\n",
-                    src.title(),
-                    c.last,
-                    c.answers,
-                    time.saturating_sub(c.at) / 1000,
-                    if busy { " · идёт опрос" } else { "" }
-                ));
-            } else {
-                s.push_str(&format!(
-                    "{} · {}\r\n",
-                    src.title(),
-                    if busy {
-                        "идёт опрос"
-                    } else {
-                        "нет замеров"
-                    }
+            "загружен"
+        }
+    }
+    fn timing(&self) -> String {
+        let ticks = self.ticks.max(1) as f64;
+        let background = self
+            .tasks
+            .iter()
+            .filter_map(|t| self.costs.get(&t.source))
+            .map(|c| c.total)
+            .sum::<f64>();
+        let mut text = format!(
+            "Тиков {} · интервал {} мс (базовый {} мс) · ошибок {}\nДлительность тика {:.2} мс в среднем · последний {:.2} мс\nДлительность фоновых опросов {:.2} мс на тик, включая ожидание\n",
+            self.ticks,
+            self.period,
+            self.tick,
+            self.errors,
+            self.total / ticks,
+            self.duration,
+            background / ticks
+        );
+        let mut parts: Vec<_> = SOURCES
+            .iter()
+            .filter_map(|src| self.costs.get(src).map(|c| (src.title(), c.cycles)))
+            .collect();
+        parts.push(("Отрисовка и трей", self.shell.2));
+        let total = parts.iter().map(|p| p.1).sum::<u64>();
+        if total > 0 {
+            text.push_str("Доля учтённых циклов Rust без Explorer, модуля и внешних программ\n");
+            parts.sort_by_key(|x| std::cmp::Reverse(x.1));
+            for (name, n) in parts.into_iter().filter(|x| x.1 > 0) {
+                text.push_str(&format!(
+                    "  {name} · {:.1}%\n",
+                    100. * n as f64 / total as f64
                 ));
             }
         }
-        s
+        text
+    }
+    fn settings_state(&self) -> &'static str {
+        if self.cfg.error {
+            "read error"
+        } else if !self.cfg.notes.is_empty() {
+            "corrected"
+        } else if self.cfg.first {
+            "defaults"
+        } else {
+            "loaded"
+        }
+    }
+    fn legacy_ids(&self) -> impl Iterator<Item = &str> {
+        self.cfg.doc["Icons"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .map(String::as_str)
+            .filter(|id| {
+                Kind::split(id)
+                    .is_some_and(|(k, key)| matches!(k, Kind::Disk | Kind::Raid) && k.legacy(key))
+                    && self.monitor.slot(id).is_none()
+            })
+    }
+    pub fn diagnostics(&self) -> String {
+        let mut s = format!(
+            "TrayMon Rust {} · {}\nПапка установки · {}\nСчётчик CPU · {}\nДрайвер датчиков · {}\nНастройки · {} · {}\n{} {}\n",
+            env!("CARGO_PKG_VERSION"),
+            if crate::elevated() {
+                "администратор"
+            } else {
+                "обычный пользователь"
+            },
+            folder().display(),
+            self.counter,
+            self.driver(),
+            folder().join("TrayMon.json").display(),
+            if self.cfg.error {
+                "ошибка чтения"
+            } else if self.cfg.first {
+                "умолчания"
+            } else {
+                "прочитаны"
+            },
+            self.note,
+            self.event_error
+        );
+        for note in &self.cfg.notes {
+            s.push_str(&format!("  {note}\n"));
+        }
+        for id in self.legacy_ids() {
+            s.push_str(&format!("{id} · старый ключ не применён, проверьте серийный номер и скопируйте локальный ключ из меню\n"));
+            let prefix = format!("{}@", id.to_lowercase());
+            for candidate in self
+                .monitor
+                .slots
+                .iter()
+                .filter(|s| s.live() && s.id.to_lowercase().starts_with(&prefix))
+            {
+                s.push_str(&format!("  Возможный владелец · {}\n", candidate.id));
+            }
+        }
+        if folder().join("TrayMon.Provider.dll").is_file() {
+            let info = crate::provider::action("inspect");
+            s.push_str(&format!(
+                "Автозапуск · {}\nВладелец папки · {}\nПроверка установки · {}\n",
+                crate::provider::task_description(&info["task"]),
+                name(&info["owner"]).unwrap_or("неизвестен"),
+                name(&info["reason"]).or(name(&info["error"])).unwrap_or(
+                    if info["refused"] == false {
+                        "защищена"
+                    } else {
+                        "нет подтверждения"
+                    }
+                )
+            ));
+            for (owner, files) in info["owners"].as_object().into_iter().flatten() {
+                s.push_str(&format!("  Владелец файлов · {owner} · {files}\n"));
+            }
+        }
+        s.push_str(&crate::log::diagnostics(self));
+        s.push_str(&self.timing());
+        let time = now();
+        for src in SOURCES {
+            let task = self.tasks.iter().find(|t| t.source == src);
+            let cost = self.costs.get(&src);
+            let age = |v: u64| {
+                if v == 0 {
+                    "ни разу".into()
+                } else {
+                    format!("{} с назад", time.saturating_sub(v) / 1000)
+                }
+            };
+            let at = cost.map_or(0, |c| c.at);
+            let success = cost.map_or(0, |c| c.success);
+            let due = task.map_or(at + src.period(), |t| t.due.max(t.retry));
+            let next = if task.is_some_and(|t| t.busy) {
+                "идёт опрос".into()
+            } else if due <= time {
+                "на следующем тике".into()
+            } else {
+                format!("через {} с", (due - time).div_ceil(1000))
+            };
+            s.push_str(&format!(
+                "\n{} · ответ {}{} · попытка {} · {}\n",
+                src.title(),
+                age(success),
+                if success > 0 && time.saturating_sub(success) > src.max_age(self.period) {
+                    " (устарел)"
+                } else {
+                    ""
+                },
+                age(task.map_or(at, |t| t.attempted)),
+                next
+            ));
+            if let Some(c) = cost {
+                s.push_str(&format!(
+                    "  {:.2} мс · показаний {} · {}\n",
+                    c.last, c.answers, c.note
+                ));
+            }
+        }
+        for kind in crate::model::KINDS
+            .into_iter()
+            .filter(|k| k.pool().len() > 1)
+        {
+            let rows = self.monitor.slots.iter().filter(|s| s.kind == kind);
+            let used = rows.clone().filter(|s| s.suffix.is_some()).count();
+            let missing = rows.count() - used;
+            s.push_str(&format!(
+                "{} · занято {}/{} · без значка {missing}\n",
+                kind.label(),
+                used,
+                kind.pool().len()
+            ));
+        }
+        s.replace("\r\n", "\n").replace('\n', "\r\n")
     }
 }
 
-// Public reports are a whitelist. No paths, hardware keys, adapter descriptions,
-// process names, user labels, arbitrary error text or raw provider output.
+// Public reports use only structural data. Keep local names, paths, errors and
+// arbitrary provider text out of every CLI mode, including tick differences.
 pub struct Redactor;
 impl Redactor {
-    pub fn report(e: &Engine, icons: bool) -> String {
-        let mut text = format!(
-            "TrayMon Rust {} · {}\ncounter in use: {}\nsettings file: {}\n",
+    fn public_name(s: &crate::model::Slot) -> String {
+        format!(
+            "{} {} {}",
+            s.suffix
+                .map(|n| format!("{n:02x}"))
+                .unwrap_or_else(|| "--".into()),
+            s.kind.label(),
+            s.number
+        )
+    }
+    fn values(e: &Engine, icons: bool) -> String {
+        let mut text = String::new();
+        let at = now();
+        for kind in crate::model::KINDS {
+            for s in e.monitor.slots.iter().filter(|s| s.kind == kind) {
+                let v = s
+                    .value()
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "—".into());
+                let visibility = if !icons {
+                    ""
+                } else if s.enabled(&e.cfg) {
+                    "on  "
+                } else {
+                    "off "
+                };
+                text.push_str(&format!(
+                    "{visibility}{} · {v} {} · {}",
+                    Self::public_name(s),
+                    s.unit(),
+                    s.level.label()
+                ));
+                if s.waiting {
+                    text.push_str(" · ожидание после сна");
+                } else if !s.live() {
+                    text.push_str(" · ");
+                    text.push_str(if matches!(kind, Kind::CpuTemp | Kind::Fan) {
+                        e.driver()
+                    } else if at.saturating_sub(s.seen) > kind.source().max_age(e.period) {
+                        "снимок устарел"
+                    } else {
+                        "источник не ответил"
+                    });
+                }
+                if !s.measured.is_empty() && kind.source().period() != 0 {
+                    text.push_str(&format!(" · снимку {} с", at.saturating_sub(s.seen) / 1000));
+                }
+                if !icons && s.live() {
+                    for (field, n) in &s.data.facts {
+                        text.push_str(&format!(" · {field} {n:.2}"));
+                    }
+                    if let Some((w, c)) = s.data.limits {
+                        text.push_str(&format!(" · порог {w}/{c} °C"));
+                    }
+                }
+                text.push('\n');
+            }
+        }
+        text
+    }
+    fn header(e: &Engine) -> String {
+        let n = e
+            .monitor
+            .slots
+            .iter()
+            .filter(|s| s.kind == Kind::Gpu && s.live())
+            .count();
+        let ups = e.costs.get(&Ups).is_some_and(|c| c.answers != 0);
+        format!(
+            "TrayMon Rust {} · {}\nСнимок {}\ncounter in use: {}\nsettings file: {} · замечаний {} · старых ключей дисков {}\nsensor driver: {}\nGPU: {n} · ИБП {} · smartctl {}\n",
             env!("CARGO_PKG_VERSION"),
             if crate::elevated() {
                 "elevated"
             } else {
                 "unelevated"
             },
+            stamp(),
             e.counter,
-            if e.cfg.error {
-                "read error"
-            } else if e.cfg.first {
-                "defaults"
+            e.settings_state(),
+            e.cfg.notes.len(),
+            e.legacy_ids().count(),
+            e.driver(),
+            if ups {
+                "отвечает"
             } else {
-                "loaded"
+                "нет ответа"
+            },
+            if e.smartctl {
+                "найден"
+            } else {
+                "недоступен"
             }
-        );
-        for kind in crate::model::KINDS {
-            for (i, s) in e
-                .monitor
-                .slots
-                .iter()
-                .filter(|s| s.kind == kind)
-                .enumerate()
+        )
+    }
+    pub fn report(e: &Engine, icons: bool) -> String {
+        let mut text = Self::header(e);
+        text.push_str(&e.timing());
+        text.push_str(&format!(
+            "Отрисовок {} · вызовов в трей {}\n",
+            e.shell.0, e.shell.1
+        ));
+        text.push_str(&Self::values(e, icons));
+        text.push_str("Переходы тревог\n");
+        for t in &e.monitor.history {
+            text.push_str(&format!(
+                "  {} с назад · {} {} · {} → {} · обязательный {}\n",
+                now().saturating_sub(t.when) / 1000,
+                t.kind.label(),
+                t.number,
+                t.before.label(),
+                t.after.label(),
+                if t.required { "да" } else { "нет" }
+            ));
+        }
+        text
+    }
+    fn changes(
+        e: &Engine,
+        prior: &mut HashMap<(Kind, usize), (String, crate::model::Alarm)>,
+    ) -> String {
+        let mut text = String::new();
+        for s in &e.monitor.slots {
+            let next = (s.text(), s.level);
+            if let Some(old) = prior.insert((s.kind, s.number), next.clone())
+                && old != next
             {
-                let v = s
-                    .value()
-                    .map(|n| format!("{n:.2}"))
-                    .unwrap_or_else(|| "—".into());
-                let prefix = if icons {
-                    format!(
-                        "{} {} ",
-                        if s.enabled(&e.cfg) { "on " } else { "off" },
-                        s.suffix
-                            .map(|n| format!("{n:02x}"))
-                            .unwrap_or_else(|| "--".into())
-                    )
-                } else {
-                    String::new()
-                };
                 text.push_str(&format!(
-                    "{prefix}{} {} · {v} {} · {}\n",
-                    kind.label(),
-                    i + 1,
-                    s.unit(),
-                    s.level.label()
+                    "  tick {}: {} {}/{} → {}/{}\n",
+                    e.ticks,
+                    Self::public_name(s),
+                    old.0,
+                    old.1.label(),
+                    next.0,
+                    next.1.label()
                 ));
             }
+        }
+        text
+    }
+    fn console(e: &Engine, icons: bool, changes: &str) -> String {
+        let mut text = Self::header(e);
+        if folder().join("TrayMon.Provider.dll").is_file() {
+            let info = crate::provider::action("inspect");
+            let status = if !info["error"].is_null() {
+                "unknown"
+            } else {
+                match info["refused"].as_bool() {
+                    Some(false) => "protected",
+                    Some(true) => "unsafe for autostart",
+                    None => "unknown",
+                }
+            };
+            text.push_str(&format!("install folder: {status}\n"));
+        }
+        text.push_str(&Self::values(e, false));
+        for (index, (_, rate)) in e.top.iter().enumerate() {
+            text.push_str(&format!(
+                "top io · процесс {} · {rate:.2} МБ/с\n",
+                index + 1
+            ));
         }
         text.push_str("cost, ms (cold / warm):\n");
         for src in SOURCES {
@@ -498,12 +923,13 @@ impl Redactor {
                     "  {:20} {:7.2} / {:7.2} · {}\n",
                     src.title(),
                     c.cold,
-                    c.last,
+                    c.warm,
                     c.answers
                 ));
             }
         }
         if icons {
+            text.push_str(changes);
             text.push_str(&format!(
                 "icons: {} shown of {} known   ticks: {}   errors: {}\n",
                 e.monitor.slots.iter().filter(|s| s.enabled(&e.cfg)).count(),
@@ -511,25 +937,34 @@ impl Redactor {
                 e.ticks,
                 e.errors
             ));
-            if e.dry {
-                text.push_str("shell not touched in dry run · renders 0 · shell calls 0\n");
-            }
+            text.push_str(&Self::values(e, true));
+            text.push_str(&format!("shell not touched in dry run · renders 0 · shell calls 0\ntick {:.2} ms (includes background reads)\n",e.duration));
         }
         text
     }
 }
 
-pub fn once(icons: bool, ticks: u64) -> i32 {
+pub fn once(icons: bool, ticks: u64, report: bool) -> i32 {
     let mut e = Engine::new(true, false);
+    if report {
+        e.run_tick(e.tick, true, &[]);
+        crate::output(&Redactor::report(&e, true));
+        return i32::from(e.errors != 0);
+    }
     e.run_tick(e.tick, true, &[]);
     thread::sleep(Duration::from_millis(150));
     e.ticks = 0;
+    let mut prior = HashMap::new();
+    let mut changes = String::new();
     for i in 0..if icons { ticks } else { 1 } {
         if i > 0 {
             thread::sleep(Duration::from_millis(e.tick));
         }
         e.run_tick(e.tick, i == 0, &[]);
+        if icons {
+            changes.push_str(&Redactor::changes(&e, &mut prior));
+        }
     }
-    crate::output(&Redactor::report(&e, icons));
+    crate::output(&Redactor::console(&e, icons, &changes));
     i32::from(e.errors != 0)
 }

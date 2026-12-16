@@ -140,21 +140,24 @@ pub fn reading(values: [Option<u32>; 5]) -> Option<Reading> {
     let status = status.filter(|n| (2..=17).contains(n));
     let minutes = ticks.filter(|n| *n <= 36_000_000).map(|t| t as f64 / 6000.);
     let replace = replace.filter(|v| matches!(v, 1 | 2)).map(|v| v == 2);
-    if charge.is_none() && status.is_none() && minutes.is_none() && replace.is_none() {
-        return None;
-    }
     let mut row = Reading::new(Kind::Ups, "", charge);
     let mode = match status {
         Some(2) => "от сети",
         Some(3) => "от батареи",
-        Some(4 | 12) => "AVR",
-        Some(6 | 9 | 10 | 16 | 17) => "байпас",
+        Some(4) => "от сети, AVR повышает напряжение",
+        Some(12) => "от сети, AVR понижает напряжение",
+        Some(6) => "программный байпас",
+        Some(9) => "переключён на байпас",
+        Some(10) => "байпас из-за отказа оборудования",
+        Some(16) => "аварийный статический байпас",
+        Some(17) => "резерв статического байпаса",
         Some(7) => "выход выключен",
         Some(8) => "перезагрузка",
         Some(13) => "эко-режим",
         Some(14) => "горячий резерв",
         Some(15) => "тест батареи",
-        Some(5 | 11) => "сон",
+        Some(5) => "спящий режим по таймеру",
+        Some(11) => "сон до восстановления питания",
         _ => "режим неизвестен",
     };
     row.detail = format!(
@@ -164,14 +167,22 @@ pub fn reading(values: [Option<u32>; 5]) -> Option<Reading> {
             .unwrap_or_else(|| "заряд неизвестен".into())
     );
     if let Some(t) = ticks.filter(|_| minutes.is_some()) {
+        row.facts.push(("осталось мин", t as f64 / 6000.));
         row.detail
             .push_str(&format!(" · {} мин {:02} с", t / 6000, t / 100 % 60));
     }
     if let Some(l) = load.filter(|n| *n <= 200) {
+        row.facts.push(("нагрузка %", l as f64));
         row.detail.push_str(&format!(" · нагрузка {l}%"));
     }
     if replace == Some(true) {
         row.detail.push_str(" · заменить батарею");
+    }
+    if let Some(status) = status {
+        row.facts.push(("режим", status as f64));
+    }
+    if let Some(replace) = replace {
+        row.facts.push(("замена батареи", f64::from(replace)));
     }
     row.power = Some(Power {
         battery: match status {
@@ -190,12 +201,14 @@ pub fn reading(values: [Option<u32>; 5]) -> Option<Reading> {
 pub struct UpsReader {
     fields: Vec<usize>,
     id: u32,
+    pub note: String,
 }
 impl UpsReader {
     pub fn new() -> Self {
         Self {
             fields: (0..5).collect(),
             id: 1,
+            note: String::new(),
         }
     }
     pub fn poll(&mut self, cfg: &Value, reset: bool) -> Option<Reading> {
@@ -204,7 +217,12 @@ impl UpsReader {
         }
         let host = name(&cfg["Host"]).unwrap_or("127.0.0.1");
         let port = integer(&cfg["Port"], 1, 65535, 161) as u16;
-        let community = name(&cfg["Community"]).unwrap_or("public").as_bytes();
+        let community = cfg["Community"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("public")
+            .as_bytes();
+        self.note = format!("Нет ответа от SNMP-агента {host}:{port}");
         if community.len() > 4096 {
             return None;
         }
@@ -223,10 +241,59 @@ impl UpsReader {
                 socket
                     .set_read_timeout(Some(timeout.checked_sub(start.elapsed())?))
                     .ok()?;
-                let n = socket.recv(&mut bytes).ok()?;
+                let n = match socket.recv(&mut bytes) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let why = match err.kind() {
+                            std::io::ErrorKind::ConnectionReset => {
+                                "Порт закрыт, проверьте службу SNMP"
+                            }
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                                "Истекло время ожидания SNMP"
+                            }
+                            _ => "Ошибка получения SNMP",
+                        };
+                        self.note = format!("{why} · {host}:{port} · {err}");
+                        return None;
+                    }
+                };
                 match parse(&bytes[..n], self.id, community, &self.fields) {
-                    Some(Reply::Data(values)) => return reading(values),
+                    Some(Reply::Data(values)) => {
+                        self.note = format!("SNMP-агент отвечает · {host}:{port}");
+                        for (i, (field, min, max)) in [
+                            ("заряд", 0, 100),
+                            ("остаток времени", 0, 36_000_000),
+                            ("режим питания", 2, 17),
+                            ("нагрузка", 0, 200),
+                            ("замена батареи", 1, 2),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let why = if !self.fields.contains(&i) {
+                                "не поддерживается"
+                            } else if let Some(v) = values[i] {
+                                if (min..=max).contains(&v) {
+                                    continue;
+                                }
+                                "значение вне диапазона"
+                            } else {
+                                "значение отсутствует или неизвестный тип"
+                            };
+                            self.note.push_str(&format!("\r\n  {field} · {why}"));
+                        }
+                        let mut row = reading(values)?;
+                        if !self.fields.contains(&0) {
+                            row.detail
+                                .push_str(" · агент не поддерживает чтение заряда");
+                        }
+                        return Some(row);
+                    }
                     Some(Reply::Drop(i)) => {
+                        if self.fields.len() == 1 {
+                            self.note = "Агент не отдал ни одного из запрошенных значений".into();
+                            return None;
+                        }
                         self.fields.remove(i);
                         break;
                     }

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod atomic_file;
 mod config;
 mod engine;
 mod gpu;
@@ -12,6 +13,7 @@ mod perf;
 mod provider;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod tray;
 mod ups;
 
@@ -103,8 +105,8 @@ fn main() {
     let ticks = args
         .windows(2)
         .find(|p| p[0] == "--ticks")
-        .and_then(|p| p[1].parse::<u64>().ok())
-        .map(|v| v.clamp(1, 100));
+        .and_then(|p| p[1].parse::<i32>().ok())
+        .map(|v| v.clamp(1, 100) as u64);
     if has("--once") || has("--measure") || has("--help") {
         unsafe {
             AttachConsole(ATTACH_PARENT_PROCESS);
@@ -116,8 +118,9 @@ fn main() {
     }
     if has("--once") {
         std::process::exit(engine::once(
-            has("--icons") || has("--report"),
+            has("--icons"),
             ticks.unwrap_or(1),
+            has("--report"),
         ));
     }
     std::process::exit(app::run(has("--measure"), ticks));

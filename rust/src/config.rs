@@ -27,13 +27,19 @@ fn canonicalize(doc: &mut Value, names: &[&str]) {
     }
 }
 
-fn parse(bytes: &[u8]) -> io::Result<Value> {
+fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
     let source = std::str::from_utf8(bytes)
         .map_err(io::Error::other)?
         .trim_start_matches('\u{feff}');
-    let mut doc = jsonc_parser::parse_to_serde_value(source, &Default::default())
-        .map_err(io::Error::other)?
-        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut doc = jsonc_parser::parse_to_serde_value(
+        source,
+        &jsonc_parser::ParseOptions {
+            allow_loose_object_property_names: false,
+            ..Default::default()
+        },
+    )
+    .map_err(io::Error::other)?
+    .ok_or(io::ErrorKind::InvalidData)?;
     canonicalize(
         &mut doc,
         &[
@@ -65,12 +71,53 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
             doc[key] = json!({});
         }
         let entries = doc[key].as_object_mut().unwrap();
-        entries.retain(|_, v| !v.is_null());
+        for value in entries.values_mut() {
+            if value.is_null() {
+                *value = json!({});
+            }
+        }
         if entries.values().any(|v| !v.is_object()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
-    for settings in doc["Icons"].as_object_mut().unwrap().values_mut() {
+    for v in [&doc["Sensors"]["UseSensorDriver"], &doc["Log"]["Enabled"]] {
+        if !v.is_null() && !v.is_boolean() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    for v in [
+        &doc["Theme"],
+        &doc["Log"]["Path"],
+        &doc["Tools"]["Smartctl"],
+        &doc["Tools"]["SmartctlScan"],
+        &doc["Ups"]["Host"],
+        &doc["Ups"]["Community"],
+    ] {
+        if !v.is_null() && !v.is_string() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    for field in ["NotPhysical", "Include"] {
+        let filters = &doc["Net"][field];
+        if !filters.is_null()
+            && filters
+                .as_array()
+                .is_none_or(|a| a.iter().any(|v| !v.is_null() && !v.is_string()))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    let speeds = &doc["Net"]["Bandwidth"];
+    if !speeds.is_null()
+        && speeds
+            .as_object()
+            .is_none_or(|m| m.values().any(|v| !v.is_number()))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut notes = Vec::new();
+    let mut dirty = false;
+    for (id, settings) in doc["Icons"].as_object_mut().unwrap() {
         canonicalize(
             settings,
             &[
@@ -89,12 +136,143 @@ fn parse(bytes: &[u8]) -> io::Result<Value> {
             ],
         );
         if settings["Warn"].as_f64() == Some(1e9) && settings["Crit"].as_f64() == Some(1e9) {
-            settings["Alerts"] = false.into();
+            if settings["Alerts"].is_null() {
+                settings["Alerts"] = false.into();
+            }
             settings.as_object_mut().unwrap().remove("Warn");
             settings.as_object_mut().unwrap().remove("Crit");
+            dirty = true;
+        }
+        for field in ["Enabled", "Alerts", "Required", "NotifyOnCritical"] {
+            if !settings[field].is_null() && !settings[field].is_boolean() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        for field in ["Label", "Color", "Ink", "Stall"] {
+            if !settings[field].is_null() && !settings[field].is_string() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        let kind = Kind::split(id).map(|p| p.0);
+        for (a, b, gb) in [("Warn", "Crit", false), ("WarnGb", "CritGb", true)] {
+            let max = if !gb && kind.is_some_and(Kind::inverted) {
+                100.
+            } else {
+                1e6
+            };
+            let (w, c) = (number(&settings[a], max), number(&settings[b], max));
+            let mut invalid = false;
+            for f in [a, b] {
+                if !settings[f].is_null() {
+                    if !settings[f].is_number() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    invalid |= number(&settings[f], max).is_none();
+                }
+            }
+            if invalid
+                || w.zip(c)
+                    .is_some_and(|(w, c)| if gb { w <= c } else { w >= c })
+            {
+                clear_pair(id, settings, a, b, &mut notes);
+            } else if !gb
+                && let Some(k) = kind
+                && k.ranked()
+                && !k.fan()
+                && k != Kind::Disk
+            {
+                check_order(id, settings, k.defaults(), &mut notes);
+                if matches!(
+                    k,
+                    Kind::Cpu | Kind::Ram | Kind::Free | Kind::Gpu | Kind::Vram
+                ) && [w, c].into_iter().flatten().any(|v| v > 100.)
+                {
+                    notes.push(format!("{id} · порог выше 100 % недостижим"));
+                }
+            }
         }
     }
-    Ok(doc)
+    for (section, key, min, max, default) in [
+        ("", "TickMs", 2000, 60000, 2000),
+        ("Ups", "Port", 1, 65535, 161),
+        ("Ups", "TimeoutMs", 200, 30000, 1500),
+        ("Log", "EverySeconds", 30, i32::MAX as u64, 60),
+        ("Log", "MaxMb", 1, 4096, 32),
+    ] {
+        let target = if section.is_empty() {
+            &mut doc
+        } else if doc[section].is_object() {
+            &mut doc[section]
+        } else {
+            continue;
+        };
+        if let Some(v) = target.get_mut(key) {
+            if v.as_i64().is_none() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if !v.as_u64().is_some_and(|v| (min..=max).contains(&v)) {
+                notes.push(format!("{key} → {default}"));
+                *v = json!(default);
+            }
+        }
+    }
+    if let Some(speed) = doc
+        .get_mut("Net")
+        .and_then(|v| v.get_mut("Bandwidth"))
+        .and_then(Value::as_object_mut)
+    {
+        speed.retain(|key, value| {
+            let ok = value.as_f64().is_some_and(|n| n > 0.) && !key.trim().is_empty();
+            if !ok {
+                notes.push(format!("Пропущена полоса сети · {key}"));
+            }
+            ok
+        });
+    }
+    if let Some(scan) = name(&doc["Tools"]["SmartctlScan"])
+        && !scan_allowed(scan)
+    {
+        doc["Tools"]["SmartctlScan"] = "--scan-open -d csmi".into();
+        notes.push("Tools.SmartctlScan → --scan-open -d csmi".into());
+        dirty = true;
+    }
+    Ok((doc, notes, dirty))
+}
+
+fn scan_allowed(args: &str) -> bool {
+    let device = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b",+/._-".contains(&c))
+    };
+    let mut tokens = args.split_whitespace();
+    let mut scan = false;
+    while let Some(t) = tokens.next() {
+        match t {
+            "--scan" | "--scan-open" => scan = true,
+            "-d" if tokens.next().is_some_and(device) => {}
+            _ if t.strip_prefix("--device=").is_some_and(device) => {}
+            _ => return false,
+        }
+    }
+    scan
+}
+fn clear_pair(id: &str, s: &mut Value, a: &str, b: &str, notes: &mut Vec<String>) {
+    if let Some(obj) = s.as_object_mut() {
+        obj.remove(a);
+        obj.remove(b);
+    }
+    notes.push(format!("{id} · пропущены неверные пороги {a}/{b}"));
+}
+fn check_order(id: &str, s: &mut Value, default: (f64, f64), notes: &mut Vec<String>) {
+    if s["Warn"].as_f64().unwrap_or(default.0) >= s["Crit"].as_f64().unwrap_or(default.1) {
+        clear_pair(id, s, "Warn", "Crit", notes);
+    }
+}
+fn same_guid(a: &Value, b: &Value) -> bool {
+    a.as_str()
+        .zip(b.as_str())
+        .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 pub fn integer(field: &Value, min: u64, max: u64, fallback: u64) -> u64 {
@@ -127,6 +305,8 @@ pub struct Config {
     pub doc: Value,
     pub first: bool,
     pub error: bool,
+    pub notes: Vec<String>,
+    pub moved_bad: bool,
     path: PathBuf,
     baseline: Option<Vec<u8>>,
     saved_slots: Value,
@@ -151,7 +331,8 @@ impl Config {
         };
         let error = parsed.is_err();
         let baseline = bytes.unwrap_or_default();
-        let doc = parsed.unwrap_or_else(|_| json!({"Icons": {}, "Slots": {}}));
+        let (doc, notes, dirty) =
+            parsed.unwrap_or_else(|_| (json!({"Icons": {}, "Slots": {}}), vec![], false));
         Self {
             first: baseline.is_none() || error,
             saved_slots: doc["Slots"].clone(),
@@ -159,24 +340,49 @@ impl Config {
             error,
             path,
             baseline,
-            dirty: false,
+            dirty,
+            notes,
+            moved_bad: false,
+        }
+    }
+    pub fn startup(path: PathBuf) -> Self {
+        let mut cfg = Self::open(path);
+        if cfg.error
+            && cfg.baseline.is_some()
+            && let Ok(_lock) = crate::atomic_file::lock(&cfg.path)
+            && read(&cfg.path).ok().as_ref() == Some(&cfg.baseline)
+            && crate::atomic_file::move_new(&cfg.path, &cfg.path.with_extension("json.bad")).is_ok()
+        {
+            cfg.baseline = None;
+            cfg.moved_bad = true;
+        }
+        cfg
+    }
+    pub fn disk_limits(&mut self, id: &str, limits: Option<(f64, f64)>) {
+        if let Some(s) = self.doc["Icons"].get_mut(id) {
+            check_order(
+                id,
+                s,
+                limits.unwrap_or(Kind::Disk.defaults()),
+                &mut self.notes,
+            );
         }
     }
 
     pub fn poll(&mut self) -> io::Result<bool> {
         let incoming = read(&self.path)?;
-        if incoming == self.baseline && !self.error {
+        if incoming == self.baseline && (!self.error || self.moved_bad) {
             return Ok(false);
         }
-        let bytes = incoming.as_deref().ok_or(io::ErrorKind::NotFound)?;
-        let mut next = parse(bytes)?;
+        let bytes = incoming.as_deref().unwrap_or(b"{}");
+        let (mut next, notes, dirty) = parse(bytes)?;
         let baseline = next["Slots"].clone();
         // A release applies only to the same assignment we read. A concurrent
         // reassignment in another session must survive our reload.
         for (pool, previous) in self.saved_slots.as_object().unwrap() {
             for (key, guid) in previous.as_object().unwrap() {
                 if self.doc["Slots"][pool][key].is_null()
-                    && &next["Slots"][pool][key] == guid
+                    && same_guid(&next["Slots"][pool][key], guid)
                     && let Some(slots) = next["Slots"][pool].as_object_mut()
                 {
                     slots.remove(key);
@@ -191,7 +397,7 @@ impl Config {
                 }
                 if next["Slots"][pool]
                     .as_object()
-                    .is_some_and(|p| p.values().any(|v| v == guid))
+                    .is_some_and(|p| p.values().any(|v| same_guid(v, guid)))
                 {
                     continue;
                 }
@@ -199,7 +405,8 @@ impl Config {
             }
         }
         self.saved_slots = baseline;
-        self.dirty = next["Slots"] != self.saved_slots;
+        self.dirty = dirty || next["Slots"] != self.saved_slots;
+        self.notes = notes;
         self.baseline = incoming;
         self.doc = next;
         self.first = false;
@@ -211,12 +418,13 @@ impl Config {
         if !self.dirty && !force {
             return Ok(());
         }
-        if self.error {
+        if self.error && !self.moved_bad {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let tmp = self
-            .path
-            .with_extension(format!("json.{}.tmp", std::process::id()));
+        let _lock = crate::atomic_file::lock(&self.path)?;
+        let tmp =
+            self.path
+                .with_extension(format!("json.{}.{}.tmp", std::process::id(), crate::now()));
         let mut file = fs::File::create_new(&tmp)?;
         let result = (|| {
             let bytes = serde_json::to_vec_pretty(&self.doc)?;
@@ -227,8 +435,10 @@ impl Config {
             if read(&self.path)? != self.baseline {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            fs::rename(&tmp, &self.path)?;
+            crate::atomic_file::publish(&tmp, &self.path, self.baseline.as_deref(), &bytes)?;
             self.baseline = Some(bytes);
+            self.first = false;
+            self.error = false;
             self.saved_slots = self.doc["Slots"].clone();
             self.dirty = false;
             Ok(())
@@ -240,23 +450,82 @@ impl Config {
     }
 
     pub fn change(&mut self, id: &str, values: &[(&str, Value)]) -> io::Result<()> {
-        self.poll()?;
-        let old = self.doc.clone();
-        let entry = &mut self.doc["Icons"][id];
-        for (key, value) in values {
-            if value.is_null() {
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.remove(*key);
-                }
-            } else {
-                entry[*key] = value.clone();
+        self.commit(id, values, false)
+    }
+    pub fn commit(
+        &mut self,
+        id: &str,
+        values: &[(&str, Value)],
+        temporary: bool,
+    ) -> io::Result<()> {
+        self.commit_checked(id, values, temporary, None)
+    }
+    pub fn commit_checked(
+        &mut self,
+        id: &str,
+        values: &[(&str, Value)],
+        temporary: bool,
+        default: Option<(f64, f64)>,
+    ) -> io::Result<()> {
+        for attempt in 0..2 {
+            let read = self.poll();
+            if read.is_err() && !temporary {
+                return read.map(|_| ());
             }
+            let old = self.doc.clone();
+            for &(key, ref value) in values {
+                if key != "Theme" && value.is_null() && self.doc["Icons"].get(id).is_none() {
+                    continue;
+                }
+                let entry = if key == "Theme" {
+                    &mut self.doc
+                } else {
+                    &mut self.doc["Icons"][id]
+                };
+                if value.is_null() {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.remove(key);
+                    }
+                } else {
+                    entry[key] = value.clone();
+                }
+            }
+            if let Some((w, c)) = default {
+                let entry = &self.doc["Icons"][id];
+                if entry["Warn"].as_f64().unwrap_or(w) >= entry["Crit"].as_f64().unwrap_or(c) {
+                    self.doc = old;
+                    return Err(io::Error::other(
+                        "Пороги в файле изменились. Укажите новую пару порогов.",
+                    ));
+                }
+            }
+            if id != "cpu.temp"
+                && self.doc["Icons"][id].as_object().is_some_and(|s| {
+                    s.iter()
+                        .all(|(key, v)| v.is_null() || key == "Enabled" && v == true)
+                })
+            {
+                self.doc["Icons"].as_object_mut().unwrap().remove(id);
+            }
+            if let Err(e) = read.and_then(|_| self.save(true)) {
+                if attempt == 0 && e.kind() == io::ErrorKind::WouldBlock {
+                    self.doc = old;
+                    continue;
+                }
+                if temporary {
+                    self.dirty = true;
+                } else {
+                    self.doc = old;
+                }
+                return Err(e);
+            }
+            return Ok(());
         }
-        if let Err(e) = self.save(true) {
-            self.doc = old;
-            return Err(e);
-        }
-        Ok(())
+        unreachable!()
+    }
+    pub fn ensure_enabled(&mut self, id: &str) {
+        self.doc["Icons"][id]["Enabled"] = true.into();
+        self.dirty = true;
     }
 
     pub fn migrate(&mut self, old: &str, id: &str) {
@@ -279,6 +548,9 @@ impl Config {
     pub fn release(&mut self, kind: Kind, key: &str) {
         if let Some(map) = self.doc["Slots"][kind.id()].as_object_mut() {
             self.dirty |= map.remove(key).is_some();
+            if map.is_empty() {
+                self.doc["Slots"].as_object_mut().unwrap().remove(kind.id());
+            }
         }
     }
 }

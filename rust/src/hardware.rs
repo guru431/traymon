@@ -23,6 +23,10 @@ pub fn core(query: &mut Query, now: u64) -> Vec<Reading> {
         let used = m.ullTotalPhys.saturating_sub(m.ullAvailPhys) as f64 / GB;
         ram.value = Some(used);
         ram.severity = Some(m.dwMemoryLoad as f64);
+        ram.facts = vec![
+            ("всего", m.ullTotalPhys as f64 / GB),
+            ("занято %", m.dwMemoryLoad as f64),
+        ];
         ram.detail = format!(
             "{used:.1} / {:.1} ГБ · {}% · выделено {:.1} / {:.1} ГБ",
             m.ullTotalPhys as f64 / GB,
@@ -35,7 +39,20 @@ pub fn core(query: &mut Query, now: u64) -> Vec<Reading> {
     let mut up = Reading::new(Uptime, "", Some(h));
     up.severity = Some(0.);
     let hours = h.round() as u64;
-    up.detail = format!("{} сут {} ч без перезагрузки", hours / 24, hours % 24);
+    up.detail = if hours < 24 {
+        format!("{h:.1} ч без перезагрузки")
+    } else {
+        format!(
+            "{} сут {} ч без перезагрузки{}",
+            hours / 24,
+            hours % 24,
+            if h >= 99. {
+                " (на значке сутки)"
+            } else {
+                ""
+            }
+        )
+    };
     let mut rows = vec![cpu, ram, up];
     let mut p = SYSTEM_POWER_STATUS::default();
     if unsafe { GetSystemPowerStatus(&mut p) } != 0
@@ -58,6 +75,9 @@ pub fn core(query: &mut Query, now: u64) -> Vec<Reading> {
             battery,
             ..Default::default()
         });
+        if let Some(active) = battery {
+            bat.facts.push(("от батареи", f64::from(active)));
+        }
         bat.detail = format!(
             "{} · {state}",
             charge
@@ -65,8 +85,12 @@ pub fn core(query: &mut Query, now: u64) -> Vec<Reading> {
                 .unwrap_or_else(|| "Заряд неизвестен".into())
         );
         if p.BatteryLifeTime != u32::MAX {
-            bat.detail
-                .push_str(&format!(" · {} мин", p.BatteryLifeTime / 60));
+            bat.facts
+                .push(("осталось мин", p.BatteryLifeTime as f64 / 60.));
+            bat.detail.push_str(&format!(
+                " · {} мин",
+                (p.BatteryLifeTime as f64 / 60.).round()
+            ));
         }
         rows.push(bat);
     }
@@ -95,7 +119,10 @@ pub fn space() -> Vec<Reading> {
         let pct = 100. * (1. - free / total);
         let mut row = Reading::new(Free, &key, Some(free));
         row.severity = Some(pct);
-        let amount = if free > 0. && free < 1. {
+        row.facts = vec![("всего", total), ("занято %", pct)];
+        let amount = if free > 0. && free * 1024. < 0.1 {
+            "<0,1 МБ".into()
+        } else if free > 0. && free < 1. {
             format!("{:.1} МБ", free * 1024.)
         } else {
             format!("{free:.1} ГБ")
@@ -135,7 +162,7 @@ pub fn temperature(buf: &[u8]) -> Option<(f64, Option<(f64, f64)>)> {
     }
     let size = u32::from_le_bytes(buf[4..8].try_into().ok()?) as usize;
     let int = |i: usize| i16::from_le_bytes([buf[i], buf[i + 1]]);
-    if !(40..=buf.len()).contains(&size) || int(12) <= 0 {
+    if !(40..=buf.len()).contains(&size) || int(12) == 0 {
         return None;
     }
     let t = int(26);
@@ -203,61 +230,70 @@ pub fn disks() -> Vec<Reading> {
 // Attach wear only to a unique model match. A partially covered model uses the
 // complete library set, otherwise two identical drives could exchange identities.
 pub fn merge(disks: &mut Vec<Reading>, library: &serde_json::Value) {
+    let normalize = |s: &str| {
+        let lower = s.trim().to_lowercase();
+        lower
+            .strip_prefix("nvme ")
+            .unwrap_or(&lower)
+            .trim()
+            .to_owned()
+    };
     if let Some(all) = library.as_array() {
         let mut models = std::collections::BTreeMap::<String, Vec<_>>::new();
         for r in all {
             if let Some(s) = r["Name"].as_str() {
-                models.entry(s.to_lowercase()).or_default().push(r);
+                models.entry(normalize(s)).or_default().push(r);
             }
         }
         for (model, items) in models {
             let count = disks
                 .iter()
-                .filter(|d| d.label.to_lowercase() == model)
+                .filter(|d| normalize(&d.label) == model)
                 .count();
             if items.len() > count {
-                disks.retain(|d| d.label.to_lowercase() != model);
+                disks.retain(|d| normalize(&d.label) != model);
                 for r in &items {
                     if let Some(t) = r["Temp"].as_f64() {
                         let mut row = Reading::new(Disk, "", Some(t));
                         row.label = r["Name"].as_str().unwrap().into();
+                        health(&mut row, r);
                         disks.push(row);
                     }
                 }
             }
             if items.len() == 1
-                && count <= 1
-                && let Some(d) = disks.iter_mut().find(|d| d.label.to_lowercase() == model)
+                && count == 1
+                && let Some(d) = disks.iter_mut().find(|d| normalize(&d.label) == model)
             {
-                let (wear, spare) = (
-                    items[0]["WearPercent"].as_f64(),
-                    items[0]["SparePercent"].as_f64(),
-                );
-                d.health = [
-                    wear.map(|w| w >= 95.),
-                    spare.map(|s| (0.0..10.).contains(&s)),
-                ];
-                if let Some(w) = wear {
-                    d.detail.push_str(&format!(" · износ {w}%"));
-                }
-                if let Some(s) = spare {
-                    d.detail.push_str(&format!(" · резерв {s}%"));
-                }
+                health(d, items[0]);
             }
         }
     }
     let mut serials = std::collections::HashMap::new();
-    for d in disks.iter() {
+    for d in disks.iter_mut() {
+        d.key = d.key.trim().to_uppercase();
         *serials.entry(d.key.clone()).or_insert(0) += 1;
     }
     let mut counts = std::collections::HashMap::new();
     for d in disks {
         if d.key.is_empty() || serials[&d.key] != 1 {
-            let n = counts.entry(d.label.clone()).or_insert(0);
+            let n = counts.entry(d.label.to_lowercase()).or_insert(0);
             *n += 1;
             d.key = format!("{}@unknown#{n}", d.label);
         } else {
             d.key = format!("{}@{}", d.label, d.key);
         }
+    }
+}
+fn health(d: &mut Reading, row: &serde_json::Value) {
+    if let Some(w) = row["WearPercent"].as_f64().filter(|v| *v >= 0.) {
+        d.health[0] = Some(w >= 95.);
+        d.facts.push(("износ %", w));
+        d.detail.push_str(&format!(" · износ {w}%"));
+    }
+    if let Some(s) = row["SparePercent"].as_f64().filter(|v| *v >= 0.) {
+        d.health[1] = Some(s < 10.);
+        d.facts.push(("резерв %", s));
+        d.detail.push_str(&format!(" · резерв {s}%"));
     }
 }

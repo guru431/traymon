@@ -23,7 +23,7 @@ pub fn rgb(color: u32) -> u32 {
     color.swap_bytes() >> 8
 }
 
-pub fn auto_ink(bg: u32) -> u32 {
+fn luminance(bg: u32) -> f64 {
     let channel = |shift: u32| {
         let v = ((bg >> shift) & 255) as f64 / 255.;
         if v <= 0.04045 {
@@ -32,12 +32,44 @@ pub fn auto_ink(bg: u32) -> u32 {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     };
-    let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-    if (luminance + 0.05).powi(2) > 0.0525 {
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+pub fn auto_ink(bg: u32) -> u32 {
+    if (luminance(bg) + 0.05).powi(2) > 0.0525 {
         0
     } else {
         0xffffff
     }
+}
+pub fn contrast(bg: u32, ink: Option<u32>) -> f64 {
+    let a = luminance(bg) + 0.05;
+    let b = luminance(ink.unwrap_or_else(|| auto_ink(bg))) + 0.05;
+    a.max(b) / a.min(b)
+}
+pub fn plate(level: Alarm, normal: u32) -> u32 {
+    match level {
+        Alarm::Normal => normal,
+        Alarm::Critical => 0xc43020,
+        Alarm::Warning => 0xd6aa00,
+        _ => 0x464646,
+    }
+}
+pub fn ink_color(ink: Option<&str>) -> Option<u32> {
+    match ink {
+        Some("dark") => Some(0),
+        Some("light") => Some(0xffffff),
+        _ => None,
+    }
+}
+pub fn sample(text: &str, level: Alarm, color: u32, ink: Option<u32>, side: i32) -> HICON {
+    Face {
+        text: text.into(),
+        level,
+        bg: plate(level, color),
+        ink,
+        side,
+    }
+    .draw()
 }
 
 pub fn color(s: &Slot, cfg: &Config) -> u32 {
@@ -59,17 +91,8 @@ struct Face {
 
 impl Face {
     fn new(s: &Slot, cfg: &Config, side: i32) -> Self {
-        let bg = match s.level {
-            Alarm::Normal => color(s, cfg),
-            Alarm::Critical => 0xc43020,
-            Alarm::Warning => 0xd6aa00,
-            _ => 0x464646,
-        };
-        let ink = match name(&s.settings(cfg)["Ink"]) {
-            Some("dark") => Some(0),
-            Some("light") => Some(0xffffff),
-            _ => None,
-        };
+        let bg = plate(s.level, color(s, cfg));
+        let ink = ink_color(name(&s.settings(cfg)["Ink"]));
         Self {
             text: s.text(),
             level: s.level,
@@ -247,6 +270,7 @@ struct Icon {
     hover: u64,
     retry: u64,
     failures: u64,
+    timeouts: u64,
     guid: bool,
     added: bool,
 }
@@ -255,13 +279,17 @@ pub struct Tray {
     icons: BTreeMap<u8, Icon>,
     measure: bool,
     pub renders: u64,
+    pub cycles: u64,
     pub calls: u64,
     pub errors: usize,
 }
 
 fn send(cmd: u32, d: &NOTIFYICONDATAW, calls: &mut u64) -> bool {
     *calls += 1;
-    unsafe { Shell_NotifyIconW(cmd, d) != 0 }
+    unsafe {
+        SetLastError(0);
+        Shell_NotifyIconW(cmd, d) != 0
+    }
 }
 
 impl Tray {
@@ -271,6 +299,7 @@ impl Tray {
             measure,
             icons: BTreeMap::new(),
             renders: 0,
+            cycles: 0,
             calls: 0,
             errors: 0,
         }
@@ -284,8 +313,10 @@ impl Tray {
     pub fn invalidate(&mut self, explorer_restart: bool) {
         for icon in self.icons.values_mut() {
             icon.side = 0;
-            icon.face = None;
             if explorer_restart {
+                icon.face = None;
+                icon.failures = 0;
+                icon.timeouts = 0;
                 icon.added = false;
                 icon.retry = 0;
                 icon.guid = !self.measure;
@@ -293,6 +324,7 @@ impl Tray {
         }
     }
     pub fn update(&mut self, e: &Engine) {
+        let before = crate::engine::cycles();
         self.icons.retain(|&id, icon| {
             if e.monitor
                 .slots
@@ -321,6 +353,16 @@ impl Tray {
             }
             let face = Face::new(s, &e.cfg, icon.side);
             icon.tip = e.tip(s);
+            let mut available = 127;
+            if let Some((i, _)) = icon.tip.char_indices().find(|(_, c)| {
+                if c.len_utf16() > available {
+                    return true;
+                }
+                available -= c.len_utf16();
+                false
+            }) {
+                icon.tip.truncate(i);
+            }
             if icon.added && icon.face.as_ref() == Some(&face) {
                 if at.saturating_sub(icon.hover) < 4000 && icon.sent != icon.tip {
                     let mut d = data(self.hwnd, id, icon.guid);
@@ -328,6 +370,8 @@ impl Tray {
                     copy(&mut d.szTip, &icon.tip);
                     if send(NIM_MODIFY, &d, &mut self.calls) {
                         icon.sent.clone_from(&icon.tip);
+                    } else {
+                        icon.added = false;
                     }
                 }
                 continue;
@@ -347,11 +391,26 @@ impl Tray {
             }
             if !icon.added {
                 icon.added = send(NIM_ADD, &d, &mut self.calls);
-                if !icon.added && icon.guid {
-                    d.uFlags &= !NIF_GUID;
-                    icon.added = send(NIM_ADD, &d, &mut self.calls);
-                    if icon.added {
-                        icon.guid = false;
+                if !icon.added {
+                    if unsafe { GetLastError() } == ERROR_TIMEOUT {
+                        icon.added = send(NIM_MODIFY, &d, &mut self.calls);
+                        icon.timeouts += 1;
+                        icon.retry = at + (icon.timeouts * 2000).min(30000);
+                    } else {
+                        send(NIM_DELETE, &data(self.hwnd, id, icon.guid), &mut self.calls);
+                        icon.added = send(NIM_ADD, &d, &mut self.calls);
+                        if !icon.added {
+                            icon.failures += 1;
+                            icon.retry = at + (icon.failures * 2000).min(60000);
+                            if icon.guid && icon.failures >= 3 {
+                                d.uFlags &= !NIF_GUID;
+                                d.guidItem = Default::default();
+                                icon.added = send(NIM_ADD, &d, &mut self.calls);
+                                if icon.added {
+                                    icon.guid = false;
+                                }
+                            }
+                        }
                     }
                 }
                 if icon.added {
@@ -367,12 +426,13 @@ impl Tray {
                 icon.face = Some(face);
                 icon.sent.clone_from(&icon.tip);
                 icon.failures = 0;
+                icon.retry = 0;
+                icon.timeouts = 0;
             } else {
                 self.errors += 1;
-                icon.failures += 1;
-                icon.retry = at + (icon.failures * 2000).min(60000);
             }
         }
+        self.cycles += crate::engine::cycles().saturating_sub(before);
     }
     pub fn hover(&mut self, id: u8) {
         let Some(icon) = self.icons.get_mut(&id) else {
@@ -387,6 +447,8 @@ impl Tray {
         copy(&mut d.szTip, &icon.tip);
         if send(NIM_MODIFY, &d, &mut self.calls) {
             icon.sent.clone_from(&icon.tip);
+        } else {
+            icon.added = false;
         }
     }
     pub fn anchor(&self, id: u8) -> POINT {
@@ -413,7 +475,7 @@ impl Tray {
             );
         }
     }
-    pub fn notify(&mut self, event: &Event) {
+    pub fn notify(&mut self, event: &Event) -> bool {
         if let Some((&id, icon)) = self.icons.iter().find(|(_, i)| i.added) {
             let mut d = data(self.hwnd, id, icon.guid);
             d.uFlags |= NIF_INFO;
@@ -424,16 +486,23 @@ impl Tray {
             };
             copy(&mut d.szInfoTitle, "TrayMon");
             copy(&mut d.szInfo, &event.text);
-            send(NIM_MODIFY, &d, &mut self.calls);
+            return send(NIM_MODIFY, &d, &mut self.calls);
         }
+        false
     }
 }
-impl Drop for Tray {
-    fn drop(&mut self) {
+impl Tray {
+    pub fn clear(&mut self) {
         for (&id, icon) in &self.icons {
             if icon.added {
                 send(NIM_DELETE, &data(self.hwnd, id, icon.guid), &mut self.calls);
             }
         }
+        self.icons.clear();
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.clear();
     }
 }

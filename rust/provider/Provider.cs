@@ -50,7 +50,8 @@ internal static class TrayApp
                 if (action == "slow")
                 {
                     var r = sensor.ReadSlow();
-                    return new { r.CpuTemp, r.Fans, sensor.Available, sensor.DriverBlocked };
+                    return new { r.CpuTemp, r.CpuPackage, r.Fans, sensor.Available, sensor.DriverBlocked,
+                        sensor.Ring0Note, sensor.LastError };
                 }
                 var known = request.GetProperty("models").Deserialize<string[]>();
                 sensor.RefreshDiskTemps(model => known.Count(s => string.Equals(s, model, StringComparison.OrdinalIgnoreCase)));
@@ -58,23 +59,45 @@ internal static class TrayApp
             }
             if (action == "raid")
             {
-                raid ??= new HddSensor(config.Tools);
+                if (raid is null)
+                {
+                    var tools = request.TryGetProperty("tools", out var supplied) && supplied.ValueKind == JsonValueKind.Object
+                        ? supplied.Deserialize<ToolSettings>() : config.Tools;
+                    if (!ToolSettings.ScanAllowed(tools.SmartctlScan)) tools.SmartctlScan = ToolSettings.DefaultScan;
+                    raid = new HddSensor(tools);
+                }
                 if (request.GetProperty("refresh").GetBoolean()) raid.Rediscover();
-                return raid.ReadAll().Select(d => new { d.Name, d.Temp, d.SourceKey, d.Asleep, d.Health,
+                var disks = raid.ReadAll().Select(d => new { d.Name, d.Temp, d.SourceKey, d.Asleep, d.Health,
+                    d.PreviousHealth, HealthAt = d.HealthAt?.ToString("dd.MM.yyyy HH:mm"),
                     Failed = string.IsNullOrEmpty(d.Health) ? (bool?)null : HddSensor.Failing(d.Health) }).ToArray();
+                return new { disks, raid.LastError, raid.Note, raid.AsleepUnseen, raid.Available };
             }
             if (action == "log")
             {
                 var file = request.GetProperty("path").GetString();
-                return Autostart.ExternalRefusal(Autostart.CheckFolder(AppContext.BaseDirectory),
-                    Autostart.CheckFile(file)) is null;
+                var refusal = Autostart.ExternalRefusal(Autostart.CheckFolder(AppContext.BaseDirectory),
+                    Autostart.CheckFile(file));
+                return (object)refusal ?? true;
             }
             if (action == "state") return Autostart.IsEnabled;
+            if (action is "task" or "inspect")
+            {
+                var state = Autostart.State(out var command, out var note);
+                var task = new { state = state.ToString(), command, note };
+                if (action == "task") return task;
+                var folder = AppContext.BaseDirectory;
+                var tool = HddSensor.PathOf(config.Tools.Smartctl);
+                var smartctl = File.Exists(tool) ? tool : config.Tools.Smartctl;
+                var refused = Autostart.InstallUnsafe(smartctl, out var reason);
+                var error = Autostart.LastCheckError;
+                return new { task, refused, reason, error, owner = Autostart.OwnerOf(folder),
+                    owners = Autostart.ForeignOwners(smartctl), tool, found = File.Exists(tool) };
+            }
             if (action == "shortcut")
                 return Autostart.CreateShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                     out var path, out var error) ? path : error;
             if (action == "uninstall")
-                return string.Join("\n", Autostart.Uninstall(alsoSettings: false));
+                return string.Join("\n", Autostart.Uninstall(request.TryGetProperty("settings", out var settings) && settings.GetBoolean()));
             if (action == "disable")
                 return Autostart.Disable(out var note) && !Autostart.IsEnabled ? "Автозапуск выключен." : note;
             if (action == "enable")
@@ -84,8 +107,11 @@ internal static class TrayApp
                 foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory, "TrayMon.Provider.*.json"))
                     if (Autostart.UnsafeToRun(file, out _) || Autostart.LastCheckError is not null)
                         return "Не удалось подтвердить защиту настроек модуля датчиков.";
-                return Autostart.Enable(false, File.Exists(tool) ? tool : config.Tools.Smartctl, out var why)
-                    && Autostart.IsEnabled ? "Автозапуск включён." : why;
+                var replace = request.TryGetProperty("replace", out var previous) &&
+                    Autostart.State(out var command, out _) == Autostart.TaskState.Foreign &&
+                    previous.GetString() == command;
+                return Autostart.Enable(replace, File.Exists(tool) ? tool : config.Tools.Smartctl, out var why)
+                    && Autostart.IsEnabled ? "Автозапуск включён." : why ?? "Не удалось подтвердить автозапуск.";
             }
             return null;
         }

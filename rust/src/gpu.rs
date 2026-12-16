@@ -111,7 +111,7 @@ impl Nvml {
             return vec![];
         }
         let mut rows = Vec::new();
-        for index in 0..count.min(32) {
+        for index in 0..count {
             let mut handle = null_mut();
             if unsafe { (self.device)(index, &mut handle) } != 0 || handle.is_null() {
                 continue;
@@ -132,14 +132,22 @@ impl Nvml {
             let reading = |kind: crate::model::Kind, value| {
                 let mut r = Reading::new(kind, &key, value);
                 r.old_key = Some(old.clone());
-                r.label = format!("{} · {model}", kind.label());
+                r.label = format!(
+                    "{}{} · {model}",
+                    kind.label(),
+                    if count > 1 {
+                        format!(" {}", index + 1)
+                    } else {
+                        String::new()
+                    }
+                );
                 r
             };
             let mut util = [0u32; 2];
             let has_load = self
                 .load
                 .is_some_and(|f| unsafe { f(handle, util.as_mut_ptr()) == 0 });
-            rows.push(reading(Gpu, has_load.then_some(util[0] as f64)));
+            let mut load = reading(Gpu, has_load.then_some(util[0] as f64));
             let mut mem = [0u64; 3];
             let has_mem = self
                 .mem
@@ -149,6 +157,7 @@ impl Nvml {
             if has_mem {
                 let pct = 100. * mem[2] as f64 / mem[0] as f64;
                 vram.severity = Some(pct);
+                vram.facts = vec![("всего", mem[0] as f64 / GB), ("занято %", pct)];
                 vram.detail = format!(
                     "{:.1} / {:.1} ГБ · {:.0}%",
                     mem[2] as f64 / GB,
@@ -156,18 +165,29 @@ impl Nvml {
                     pct
                 );
             }
-            rows.push(vram);
             let mut temp = 0;
             let has_temp = self
                 .temp
                 .is_some_and(|f| unsafe { f(handle, 0, &mut temp) == 0 });
-            rows.push(reading(GpuTemp, has_temp.then_some(temp as f64)));
+            let mut temperature = reading(GpuTemp, has_temp.then_some(temp as f64));
+            if has_temp && has_load {
+                load.detail.push_str(&format!(" · температура {temp} °C"));
+                temperature
+                    .detail
+                    .push_str(&format!(" · загрузка {}%", util[0]));
+            }
+            for mut row in [load, vram, temperature] {
+                if row.value.is_none() {
+                    row.detail = format!("NVML не сообщает показания · {}", row.kind.label());
+                }
+                rows.push(row);
+            }
             let mut n = 1;
             if self.fans.is_some_and(|f| unsafe { f(handle, &mut n) != 0 }) {
                 n = 1;
             }
             let mut channels = Vec::new();
-            for fan in 0..n.min(32) {
+            for fan in 0..n {
                 let mut info = [(1 << 24) | 12, fan, 0];
                 let rpm = self
                     .rpm
@@ -178,24 +198,29 @@ impl Nvml {
                     .duty
                     .is_some_and(|f| unsafe { f(handle, fan, &mut value) == 0 })
                     .then_some(value);
-                if rpm.is_some() || duty.is_some() {
-                    channels.push((rpm, duty));
-                }
+                channels.push((rpm, duty));
             }
-            if let Some(&(rpm, duty)) = channels
-                .iter()
-                .min_by_key(|(r, d)| (r.unwrap_or(u32::MAX), d.unwrap_or(u32::MAX)))
-            {
+            let (rpm, duty, stopped) = fan_summary(&channels);
+            if rpm.is_some() || duty.is_some() {
                 let mut row = reading(GpuFan, rpm.or(duty).map(f64::from));
                 row.duty_only = rpm.is_none();
-                row.stalled_driven = channels
-                    .iter()
-                    .any(|&(r, d)| r == Some(0) && d.is_some_and(|n| n > 0));
+                row.stalled_driven = stopped;
                 if row.duty_only {
-                    row.detail = "Обороты недоступны".into();
+                    row.detail = "Драйвер не сообщает обороты, остановку не видно".into();
                 }
                 if let Some(d) = duty {
-                    row.detail.push_str(&format!(" · задание {d}%"));
+                    row.facts.push(("задание %", d as f64));
+                    row.detail.push_str(&format!(" · макс. задание {d}%"));
+                }
+                for (i, (r, d)) in channels.iter().enumerate() {
+                    let show =
+                        |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+                    row.detail.push_str(&format!(
+                        "\n№{} · {} об/мин · задание {}%",
+                        i + 1,
+                        show(*r),
+                        show(*d)
+                    ));
                 }
                 rows.push(row);
             }
@@ -204,13 +229,47 @@ impl Nvml {
     }
 }
 
+pub fn fan_summary(channels: &[(Option<u32>, Option<u32>)]) -> (Option<u32>, Option<u32>, bool) {
+    (
+        channels.iter().filter_map(|c| c.0).min(),
+        channels.iter().filter_map(|c| c.1).max(),
+        channels
+            .iter()
+            .any(|&(rpm, duty)| rpm == Some(0) && duty.is_some_and(|n| n > 0)),
+    )
+}
+
 #[derive(Default)]
 pub struct GpuReader {
     nvml: Option<Nvml>,
     retry: u64,
     failures: u8,
+    known: std::collections::HashSet<String>,
 }
 impl GpuReader {
+    pub fn needs_restart(&mut self, rows: &[Reading], now: u64) -> bool {
+        let mut identified = 0;
+        let mut lost = rows.is_empty();
+        for card in rows.iter().filter(|r| r.kind == Gpu) {
+            if card.key.len() == 8 {
+                identified += 1;
+                if !self.known.contains(&card.key) {
+                    self.known.insert(card.key.clone());
+                }
+            }
+            if !rows.iter().any(|r| {
+                r.key == card.key && matches!(r.kind, Gpu | GpuTemp | Vram) && r.value.is_some()
+            }) {
+                lost = true;
+            }
+        }
+        self.failures = if lost {
+            self.failures.saturating_add(1)
+        } else {
+            0
+        };
+        now >= self.retry && (self.failures >= 3 || identified < self.known.len())
+    }
     pub fn poll(&mut self, now: u64) -> Vec<Reading> {
         if self.nvml.is_none() && now >= self.retry {
             self.retry = now + 60000;
@@ -220,13 +279,10 @@ impl GpuReader {
             return vec![];
         };
         let rows = nvml.poll();
-        if rows.iter().any(|r| r.value.is_some()) {
-            self.failures = 0;
-        } else {
-            self.failures = self.failures.saturating_add(1);
-            if self.failures >= 3 && now >= self.retry {
-                self.nvml = None;
-            }
+        if self.needs_restart(&rows, now) {
+            self.nvml = None;
+            self.retry = now + 60000;
+            self.nvml = Nvml::open();
         }
         rows
     }
