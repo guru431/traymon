@@ -1,23 +1,16 @@
-# TrayMonR and TrayMonN
+# TrayMonN user guide
 
-Machine load and temperatures as numbers on icons in the Windows notification area — no
-windows, no graphs. Written to replace HWiNFO64 + AIDA64, which together were eating about
-30 % of a core on one server purely for sitting open.
+[TrayMon overview](../README.md) · **English** · [Русский](guide.ru.md)
 
-*(Русская версия: [README.md](README.md). The program's own interface is in Russian.)*
+[Readings](#what-it-shows) · [Settings](#settings) · [Data sources](#where-the-data-comes-from) ·
+[Installation](#installing) · [Build and diagnostics](#building-and-checking) · [Limitations](#limitations)
 
-Both [TrayMonR](TrayMonR/README.md) and [TrayMonN](TrayMonN/README.md) have offline Windows x64
-installers with a destination picker, shortcuts, optional startup at sign-in, and an icon picker
-at first launch. Updates and uninstall keep settings and logs.
+This guide covers the .NET edition. See [Getting started](../README.md#getting-started) for both installers,
+the [TrayMonR guide](../TrayMonR/README.md) for the Rust packages (in Russian) and
+[TrayMonR measurements](rust-verification.md) for the separate Rust runs.
+Run the commands below from the repository root.
 
-| Edition | Build command | Installer |
-|---|---|---|
-| TrayMonR | `.\installer\Build.ps1 -Edition TrayMonR` | `out\TrayMonR\TrayMonR-<version>-Setup-x64.exe` |
-| TrayMonN | `.\installer\Build.ps1 -Edition TrayMonN` | `out\TrayMonN\TrayMonN-<version>-Setup-x64.exe` |
-
-Building requires the .NET 10 SDK and Inno Setup 6.7.4 or later. TrayMonR also requires Cargo and
-a linker. Both editions use the same portable `TrayMon.json` format. Run one copy per session.
-The figures and instructions below describe TrayMonN. See the [TrayMonR measurements](docs/rust-verification.md).
+## Monitoring overhead
 
 | | CPU | Private RAM |
 |---|---|---|
@@ -25,22 +18,14 @@ The figures and instructions below describe TrayMonN. See the [TrayMonR measurem
 | HWiNFO64 | 15.8 % | 19 MB |
 | AIDA64 | 13.7 % | 25 MB |
 
-Measured over 120 seconds in one sitting on the same machine, all three with 17 icons enabled —
-the number of icons moves the price more than anything in the code. The limits of those figures
-are worth stating: they are each **process's** own `Process.TotalProcessorTime` on one machine
-with one set of icons; "55 times" is the ratio of the two competitors' sum to TrayMonN, not an
-advantage over either one (that is about 30 and 26); and the tray repaint inside `explorer.exe`
-is missing from all three columns, which does **not** mean it is the same for all three — how
-often an icon repaints is exactly what differs. Comparing that needs its own measurement, the
-delta of `explorer.exe`'s own processor time over the same window. TrayMonN loses on memory —
-that is the price of the .NET runtime.
+This comparison used one machine, 17 icons per application and the same 120-second window.
+Each CPU figure is the change in that process’s `TotalProcessorTime` as a fraction of one core.
+TrayMonN used the least CPU time and the most private memory in this run.
 
-**That is the entire product.** Everything below follows from it: the polling intervals, the
-deliberately coarse numbers, the choice of NVML over a sensor library for the GPU. A change that
-costs measurably more CPU is not an improvement here, it is a regression. The program reports its
-own cost: "Диагностика…" (diagnostics) shows total processor time — the only line there that
-measures CPU — plus the *duration* of a tick and of the background polls, which are stopwatch
-readings and include waiting on a socket, on an external process and on a lock.
+Windows Explorer draws the tray. Its CPU time is separate and depends on how often the icons change.
+See the [measurement procedure](measuring.md) for how to account for it. In **Программа → Диагностика…**
+(Program → Diagnostics), the total processor time measures CPU use. Tick and background poll durations
+also include time spent waiting for sockets, external processes and locks.
 
 ## What it shows
 
@@ -101,12 +86,10 @@ is no link" are different answers and are told apart. A frozen last value is the
 failure for a monitor: "network 0 Mbit/s" and "the cable is unplugged" would look identical, and
 only one of them is true.
 
-**That covers a stuck poll, not only a device that went away.** Every background measurement is
-published with the moment it was taken, and a snapshot older than two periods — or two ticks, when
-a tick is longer — does not count as alive: the icon goes grey saying "опрос не завершился —
-данные устарели на N с". Without that a hung reader looked exactly like a working one — the flag
-that stops a slow answer from overlapping the next one also stops new attempts being made. The
-diagnostics window lists the age of every source and when it is due again.
+**A stalled poll turns the icon grey too.** TrayMon timestamps background readings. A reading
+expires after twice the longer of the polling period and the current tick interval, plus 30 seconds.
+The tooltip reports the age of the last reading. Diagnostics shows the age of each reading
+and when the next poll is due.
 
 **Sleep is not a source going away.** The clock data age is measured by runs on through sleep, so
 the first tick after a wake-up saw every background snapshot as hours old: disks, RAID, fans and
@@ -223,7 +206,7 @@ and UPS state changes remain independent. The battery checkbox retains its setti
 Enabling notifications for both the summary and the same source produces one message. "Poll now" also rediscovers the disks
 behind the controller and restores SNMP OIDs the agent once refused. The diagnostics window also
 shows what the program's own cycles went to, by source and drawing, as shares — a hint where to
-look; the paired measurement in `docs/measuring.md` is what decides.
+look. Use a [paired measurement](measuring.md) to compare builds.
 
 Click the summary icon for a list of alarms, missing expected sources and full details,
 including release limits for held alarms. F5 or **Обновить** refreshes a timestamped summary
@@ -596,8 +579,8 @@ RAID controller.
 ## Requirements
 
 - Windows 10 / 11 / Server 2016+ (x64)
-- [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) or newer — the
-  build rolls forward, so a machine with only .NET 10 runs it too
+- The portable build requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) x64
+  or a compatible later version. The offline installer includes its own runtime.
 - **Administrator rights** for three things: the CPU temperature and NVMe wear come from a
   kernel sensor driver, the autostart task is created with `HighestAvailable`, and the settings
   file is opened in Notepad from `%ProgramFiles%`. Everything else works without elevation,
@@ -712,7 +695,7 @@ inside `TrayNotify\IconStreams`, which the program does not touch and says so.
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](../LICENSE).
 
 Uses [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)
 (MPL 2.0) for temperatures and fans.

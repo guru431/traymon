@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    Сверяет примеры вывода в README.md с тем, что печатает свежая сборка.
+    Сверяет примеры вывода в docs/guide.ru.md с тем, что печатает свежая сборка.
 
 .DESCRIPTION
-    Примеры `--once` в README отставали от кода уже дважды: печаталось `link 2500 Mbit/s`
+    Примеры `--once` отставали от кода уже дважды: печаталось `link 2500 Mbit/s`
     там, где программа выдавала 2384, и `disk.<номер>` там, где идентификатор давно другой.
     Скрипт не сравнивает числа — они у каждого свои — а проверяет, что набор *подписей*
-    строк совпадает: каждая метка, которую печатает сборка, встречается в примере README,
+    строк совпадает: каждая метка, которую печатает сборка, встречается в примере руководства,
     и наоборот. Вторым проходом то же делается для примера `--once --icons`: виды строк
     отчёта слоя иконок и семейства слотов.
 
@@ -21,7 +21,7 @@ param(
     # Сборка запускается через рантайм: манифест просит requireAdministrator, и из обычной
     # консоли exe не стартует, а dotnet.exe — стартует и остаётся непривилегированным.
     [string]$Dll = "out\TrayMonN\portable\TrayMonN.dll",
-    [string]$Readme = "README.md"
+    [string]$Readme = "docs\guide.ru.md"
 )
 
 $ErrorActionPreference = "Stop"
@@ -62,7 +62,7 @@ function Get-Labels([string[]]$lines) {
         }
         # Буква тома («volume   C:») — такой же машинно-зависимый хвост, как номер карты,
         # и её тоже надо свести: иначе на машине с лишним томом скрипт сообщает о расхождении
-        # с README там, где расходится только железо.
+        # с руководством там, где расходится только железо.
         if ($words.Count -gt 1 -and $words[-1] -match '^[^\W\d_]$') {
             $words = $words[0..($words.Count - 2)]
         }
@@ -127,7 +127,7 @@ $output = & dotnet $Dll --once 2>&1 | ForEach-Object { "$_" }
 $onceExit = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 # Упавшая сборка печатает трассу стека, а не отчёт, и сверка выдала бы её строки за подписи,
-# которых нет в README, — вместо того чтобы сказать, что сверять нечего.
+# которых нет в руководстве, — вместо того чтобы сказать, что сверять нечего.
 if ($onceExit -ne 0) {
     Write-Host "`n--once вернул код ${onceExit}: сборка упала, сверять нечего. Конец вывода:" -ForegroundColor Yellow
     $output | Select-Object -Last 15 | ForEach-Object { Write-Host "  $_" }
@@ -155,16 +155,16 @@ $gpuErrors = @(Get-GpuContractErrors $output)
 $failed = $gpuErrors.Count -gt 0
 if ($failed) { Write-Host ("Неполный комплект строк GPU: " + ($gpuErrors -join ", ")) -ForegroundColor Yellow }
 if ($missing) {
-    Write-Host "`nЕсть в выводе, нет в README:" -ForegroundColor Yellow
+    Write-Host "`nЕсть в выводе, нет в ${Readme}:" -ForegroundColor Yellow
     $missing | ForEach-Object { Write-Host "  $_" }
     $failed = $true
 }
 if ($stale) {
-    Write-Host "`nЕсть в README, нет в выводе (и это не опциональное железо):" -ForegroundColor Yellow
+    Write-Host "`nЕсть в $Readme, нет в выводе (и это не опциональное железо):" -ForegroundColor Yellow
     $stale | ForEach-Object { Write-Host "  $_" }
     $failed = $true
 }
-if (-not $failed) { Write-Host "`nПример --once в README совпадает с выводом по составу строк." -ForegroundColor Green }
+if (-not $failed) { Write-Host "`nПример --once в $Readme совпадает с выводом по составу строк." -ForegroundColor Green }
 
 # ---- Второй проход: пример `--once --icons` ----
 #
@@ -172,7 +172,7 @@ if (-not $failed) { Write-Host "`nПример --once в README совпадае
 # скрипт только `--once`. Здесь каждая строка отчёта относится к одному виду: переход по тикам,
 # итог `icons:`, строка слота, `shell not touched`, `tick N ms`, `last error`. Строка, которая ни
 # к одному виду не подходит, — расхождение формата, где бы она ни нашлась. Виды строк сверяются в
-# обе стороны. Слоты — только в одну: пример в README намеренно короткий, но каждое семейство в нём
+# обе стороны. Слоты — только в одну: пример в руководстве намеренно короткий, но каждое семейство в нём
 # обязано существовать в выводе (или быть железом, которого на этой машине может не быть), —
 # так ловится идентификатор старой схемы вроде `disk.0`.
 function Get-IconLabels([string[]]$lines) {
@@ -225,23 +225,23 @@ $stale = $fromDocs | Where-Object {
 $unknown = $fromCode | Where-Object { $_ -like '?? *' }
 
 if ($missing) {
-    Write-Host "`n--icons: вид строки есть в выводе, нет в README:" -ForegroundColor Yellow
+    Write-Host "`n--icons: вид строки есть в выводе, нет в ${Readme}:" -ForegroundColor Yellow
     $missing | ForEach-Object { Write-Host "  $_" }
     $failed = $true
 }
 if ($stale) {
-    Write-Host "`n--icons: есть в README, нет в выводе (и это не опциональное железо):" -ForegroundColor Yellow
+    Write-Host "`n--icons: есть в $Readme, нет в выводе (и это не опциональное железо):" -ForegroundColor Yellow
     $stale | ForEach-Object { Write-Host "  $_" }
     $failed = $true
 }
 if ($unknown) {
-    Write-Host "`n--icons: строки, формат которых скрипт не знает, — поправьте его вместе с README:" -ForegroundColor Yellow
+    Write-Host "`n--icons: строки, формат которых скрипт не знает, — поправьте его вместе с ${Readme}:" -ForegroundColor Yellow
     $unknown | ForEach-Object { Write-Host "  $_" }
     $failed = $true
 }
 if (-not $failed) {
-    Write-Host "`nПример --once --icons в README совпадает с выводом по виду строк и семействам слотов." -ForegroundColor Green
+    Write-Host "`nПример --once --icons в $Readme совпадает с выводом по виду строк и семействам слотов." -ForegroundColor Green
     exit 0
 }
-Write-Host "`nПоправьте пример в README.md (и, если строка описана и там, в README.en.md)."
+Write-Host "`nПоправьте пример в $Readme. Проверьте также описание в docs\guide.md."
 exit 1

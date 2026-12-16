@@ -712,8 +712,8 @@ public sealed class ConfigTests : IDisposable
 
 
 	[Theory]
-	[InlineData("README.md")]
-	[InlineData("README.en.md")]
+	[InlineData("guide.md")]
+	[InlineData("guide.ru.md")]
 	public void DocumentedConfigExamplesUseTheShippedSchemaAndLoad(string name)
 	{
 		var schemaFile = Path.Combine(AppContext.BaseDirectory, "TrayMon.schema.json");
