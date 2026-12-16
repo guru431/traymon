@@ -256,12 +256,7 @@ pub fn popup(
     let settings = m.sub(root, "Настройки всех значков");
     for kind in KINDS {
         for slot in e.monitor.slots.iter().filter(|s| s.kind == kind) {
-            let item = format!(
-                "{}   ·   {} {}",
-                slot.label(&e.cfg),
-                slot.text(),
-                slot.unit()
-            );
+            let item = format!("{}   ·   {}", slot.label(&e.cfg), slot.reading_text());
             let sub = m.sub(settings, &item);
             m.options(sub, e, slot);
         }

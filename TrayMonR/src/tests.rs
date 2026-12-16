@@ -857,6 +857,61 @@ fn native_panels_share_values_and_public_output_excludes_private_data() {
             assert_eq!(p.send(100, LB_GETCOUNT, 0, 0), n);
             assert_eq!(p.send(100, LB_GETCURSEL, 0, 0), 0);
         }
+        let stamp = "2026-01-02 12:00:00+03:00";
+        let mut duty = Reading::new(GpuFan, "demo", Some(65.));
+        duty.duty_only = true;
+        for (source, rows) in [
+            (
+                Source::Slow,
+                vec![
+                    Reading::new(Fan, "CPU", Some(1800.)),
+                    Reading::new(Fan, "Case", Some(1280.)),
+                ],
+            ),
+            (Source::Gpu, vec![duty]),
+            (
+                Source::Io,
+                vec![
+                    Reading::new(Net, "LAN", Some(11250.)),
+                    Reading::new(Volume, "D:", Some(12288.)),
+                ],
+            ),
+            (Source::Space, vec![Reading::new(Free, "D:", Some(2048.))]),
+            (
+                Source::Core,
+                vec![
+                    Reading::new(Uptime, "", Some(120.)),
+                    Reading::new(Battery, "", None),
+                ],
+            ),
+        ] {
+            engine
+                .monitor
+                .apply(source, rows, 1000, stamp, &mut engine.cfg);
+        }
+        p.populate(&engine);
+        let rows: Vec<_> = (0..p.send(100, LB_GETCOUNT, 0, 0) as usize)
+            .map(|i| {
+                let mut text = vec![0u16; p.send(100, LB_GETTEXTLEN, i, 0) as usize + 1];
+                let len = p.send(100, LB_GETTEXT, i, text.as_mut_ptr() as isize);
+                String::from_utf16_lossy(&text[..len as usize])
+            })
+            .collect();
+        for expected in [
+            "1800.00 об/мин",
+            "1280.00 об/мин",
+            "65.00 %",
+            "11250.00 Мбит/с",
+            "12288.00 МБ/с",
+            "2048.00 ГБ",
+            "120.00 ч",
+            "Батарея    —",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.ends_with(expected)),
+                "{expected}: {rows:?}"
+            );
+        }
         let p = Panel::open(View::Uninstall, &engine, &tray).unwrap();
         assert_eq!(p.send(panel::SETTINGS, BM_GETCHECK, 0, 0), 0);
         let mut p = Panel::open(View::Ranked, &engine, &tray).unwrap();

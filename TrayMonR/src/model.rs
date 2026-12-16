@@ -552,6 +552,11 @@ impl Slot {
     pub fn value(&self) -> Option<f64> {
         self.data.value.filter(|_| self.live())
     }
+    pub fn reading_text(&self) -> String {
+        self.value()
+            .map(|value| format!("{value:.2} {}", self.unit()))
+            .unwrap_or_else(|| "—".into())
+    }
     pub fn text(&self) -> String {
         if self.kind == Worst && self.level == Normal && self.value().is_some_and(|v| v < 78.) {
             return if self.uncertain { "?" } else { "ок" }.into();

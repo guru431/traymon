@@ -165,10 +165,7 @@ fn summary(e: &Engine, ranked: bool) -> String {
         } else {
             String::new()
         };
-        let value = s
-            .value()
-            .map(|n| format!("{n:.2} {}", s.unit()))
-            .unwrap_or_else(|| "—".into());
+        let value = s.reading_text();
         let detail = e
             .tip(s)
             .split_once('\n')
@@ -429,11 +426,10 @@ impl Panel {
         for s in ordered(e) {
             let check = if s.enabled(&e.cfg) { "☑" } else { "☐" };
             let caption = format!(
-                "{check}  {}    ·    {}    {} {}",
+                "{check}  {}    ·    {}    {}",
                 s.kind.group(),
                 s.label(&e.cfg),
-                s.text(),
-                s.unit()
+                s.reading_text()
             );
             self.send(TEXT, LB_ADDSTRING, 0, wide(&caption).as_ptr() as isize);
             self.ids.push(s.id.clone());
