@@ -1,0 +1,11 @@
+<Project>
+  <Target Name="CopyTrayMonRuntimeNotices" AfterTargets="Publish" Condition="'$(TrayMonInstaller)' == 'true'">
+    <ItemGroup>
+      <CoreRuntime Include="@(ResolvedRuntimePack->WithMetadataValue('FrameworkName', 'Microsoft.NETCore.App'))" />
+      <RuntimeLicense Include="@(CoreRuntime->'%(PackageDirectory)\LICENSE.TXT')" />
+      <RuntimeNotices Include="@(CoreRuntime->'%(PackageDirectory)\THIRD-PARTY-NOTICES.TXT')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(RuntimeLicense)" DestinationFiles="$(PublishDir)DotNet-LICENSE.txt" />
+    <Copy SourceFiles="@(RuntimeNotices)" DestinationFiles="$(PublishDir)DotNet-THIRD-PARTY-NOTICES.txt" />
+  </Target>
+</Project>

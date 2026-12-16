@@ -14,20 +14,20 @@
 
 .EXAMPLE
     pwsh tools\Check-ReadmeOutput.ps1
-    powershell -File tools\Check-ReadmeOutput.ps1 -Dll out\TrayMon.dll
+    powershell -File tools\Check-ReadmeOutput.ps1 -Dll out\TrayMonN\portable\TrayMonN.dll
 #>
 [CmdletBinding()]
 param(
     # Сборка запускается через рантайм: манифест просит requireAdministrator, и из обычной
     # консоли exe не стартует, а dotnet.exe — стартует и остаётся непривилегированным.
-    [string]$Dll = "out\TrayMon.dll",
+    [string]$Dll = "out\TrayMonN\portable\TrayMonN.dll",
     [string]$Readme = "README.md"
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-if (-not (Test-Path $Dll)) { throw "Нет сборки $Dll — сначала dotnet publish src/TrayMon.csproj -c Release -o out" }
+if (-not (Test-Path $Dll)) { throw "Нет сборки $Dll — сначала dotnet publish TrayMonN/TrayMonN.csproj -c Release -o out/TrayMonN/portable" }
 if (-not (Test-Path $Readme)) { throw "Нет файла $Readme" }
 
 # Подпись строки — всё до первого разрыва в два и более пробелов (либо до двоеточия),

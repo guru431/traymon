@@ -1,4 +1,4 @@
-# TrayMon
+# TrayMonR and TrayMonN
 
 Machine load and temperatures as numbers on icons in the Windows notification area — no
 windows, no graphs. Written to replace HWiNFO64 + AIDA64, which together were eating about
@@ -6,32 +6,33 @@ windows, no graphs. Written to replace HWiNFO64 + AIDA64, which together were ea
 
 *(Русская версия: [README.md](README.md). The program's own interface is in Russian.)*
 
-**Rust port for Windows x64.** For the full set of features run `.\rust\Build.ps1 -WithProvider`
-and unpack `out\rust.zip`. The .NET 8 module handles LibreHardwareMonitor sensors, RAID via
-smartctl, logon tasks, shortcuts, uninstall and external CSV path checks. Run
-`.\rust\Build.ps1` for the standalone package without that module. Both Rust packages
-include live icon previews and contrast ratios, light, dark and system themes, a persistent
-visibility list with keyboard access to hidden icons, grouped and ranked summaries,
-test notifications and a redacted snapshot of the displayed diagnostics. Both builds use
-the adjacent `TrayMon.json`, the same device keys and the same single-instance lock.
-Run one version at a time.
-The figures and instructions below describe the C# build. See the [Rust build guide](rust/README.md)
-and [separate measurements](docs/rust-verification.md) in Russian.
+Both [TrayMonR](TrayMonR/README.md) and [TrayMonN](TrayMonN/README.md) have offline Windows x64
+installers with a destination picker, shortcuts, optional startup at sign-in, and an icon picker
+at first launch. Updates and uninstall keep settings and logs.
+
+| Edition | Build command | Installer |
+|---|---|---|
+| TrayMonR | `.\installer\Build.ps1 -Edition TrayMonR` | `out\TrayMonR\TrayMonR-<version>-Setup-x64.exe` |
+| TrayMonN | `.\installer\Build.ps1 -Edition TrayMonN` | `out\TrayMonN\TrayMonN-<version>-Setup-x64.exe` |
+
+Building requires the .NET 10 SDK and Inno Setup 6.7.4 or later. TrayMonR also requires Cargo and
+a linker. Both editions use the same portable `TrayMon.json` format. Run one copy per session.
+The figures and instructions below describe TrayMonN. See the [TrayMonR measurements](docs/rust-verification.md).
 
 | | CPU | Private RAM |
 |---|---|---|
-| **TrayMon** (17 icons) | **0.52 %** of a core | 48 MB |
+| **TrayMonN** (17 icons) | **0.52 %** of a core | 48 MB |
 | HWiNFO64 | 15.8 % | 19 MB |
 | AIDA64 | 13.7 % | 25 MB |
 
 Measured over 120 seconds in one sitting on the same machine, all three with 17 icons enabled —
 the number of icons moves the price more than anything in the code. The limits of those figures
 are worth stating: they are each **process's** own `Process.TotalProcessorTime` on one machine
-with one set of icons; "55 times" is the ratio of the two competitors' sum to TrayMon, not an
+with one set of icons; "55 times" is the ratio of the two competitors' sum to TrayMonN, not an
 advantage over either one (that is about 30 and 26); and the tray repaint inside `explorer.exe`
 is missing from all three columns, which does **not** mean it is the same for all three — how
 often an icon repaints is exactly what differs. Comparing that needs its own measurement, the
-delta of `explorer.exe`'s own processor time over the same window. TrayMon loses on memory —
+delta of `explorer.exe`'s own processor time over the same window. TrayMonN loses on memory —
 that is the price of the .NET runtime.
 
 **That is the entire product.** Everything below follows from it: the polling intervals, the
@@ -359,7 +360,7 @@ somebody had deliberately silenced.
   working directory. It is refused only in the case where refusing buys something: **the program
   folder is protected and the configured tool is somewhere weaker** — a settings file leading an
   elevated process out of a safe folder. When the program folder itself is writable by a
-  non-administrator, smartctl runs as usual and the diagnostics window says so: TrayMon.exe and
+  non-administrator, smartctl runs as usual and the diagnostics window says so: TrayMonN.exe and
   its DLLs sitting beside it can be replaced just as easily, so blocking one tool would change
   nothing about the risk while silently costing the RAID temperatures.
 - `Tools.SmartctlScan` — a scan and nothing else: `--scan` or `--scan-open` with `-d TYPE`
@@ -497,7 +498,7 @@ than its human-readable table: Samsung and some Intel SATA SSDs report temperatu
 `FAILING_NOW` broke the pattern exactly as the disk started to fail. Sleeping drives are not
 woken (`-n standby,0`), and do not lose their icon: smartctl stops at the power check before
 reading even the model, so a sleeping disk is shown alive, with the name and health of its last
-answer and a tooltip saying it is asleep. A disk already asleep when TrayMon started has no name
+answer and a tooltip saying it is asleep. A disk already asleep when TrayMonN started has no name
 to show yet: its icon appears once it wakes, and until then "Диагностика…" and `--once` say how
 many devices are asleep unidentified. Devices are deduplicated by serial number and the device list is
 rediscovered hourly and on "poll now" — one healthy old disk used to hold the old list for ever.
@@ -563,9 +564,9 @@ broadcasts `TaskbarCreated` and the icons register again.
 
 ## Installing
 
-There is no installer: one executable plus a few DLLs.
+Use the offline installer or the portable package containing the executable and its libraries.
 
-**Put it in `%ProgramFiles%\TrayMon`, not in a profile folder.** Autostart is a scheduled
+**Put it in `%ProgramFiles%\TrayMonN`, not in a profile folder.** Autostart is a scheduled
 task running elevated with no UAC prompt, so a folder an ordinary user can write to would
 mean any process of that user could replace the executable and inherit those rights. The
 program checks the folder permissions **and those of every folder above it**. The `Delete`
@@ -584,9 +585,9 @@ created the folder. The same window lists the program's files owned by anyone bu
 SYSTEM or TrustedInstaller — what a move instead of a copy, or a manual change of owner, leaves
 behind. That too is a line to read, not a refusal.
 
-Running the assembly through the runtime (`dotnet out\TrayMon.dll`) is a way to see the
+Running the assembly through the runtime (`dotnet out\TrayMonN\portable\TrayMonN.dll`) is a way to see the
 unelevated behaviour, not an installation: `Environment.ProcessPath` is then dotnet.exe. With no
-`TrayMon.exe` beside the assembly the install actions refuse instead of registering a task for
+`TrayMonN.exe` beside the assembly the install actions refuse instead of registering a task for
 dotnet.exe without its argument.
 
 Optional alongside it: `smartctl.exe` and `drivedb.h` from smartmontools, for disks behind a
@@ -606,15 +607,15 @@ RAID controller.
 ## Building and checking
 
 ```powershell
-dotnet publish src/TrayMon.csproj -c Release -o out
-out\TrayMon.exe --once            # from an ELEVATED console
-out\TrayMon.exe --once --icons    # plus one tick of the icon layer
+dotnet publish TrayMonN/TrayMonN.csproj -c Release -o out/TrayMonN/portable
+out\TrayMonN\portable\TrayMonN.exe --once            # from an ELEVATED console
+out\TrayMonN\portable\TrayMonN.exe --once --icons    # plus one tick of the icon layer
 dotnet test tests/TrayMon.Tests/TrayMon.Tests.csproj
 ```
 
 The manifest asks for `requireAdministrator`, so `--once` will not start from an ordinary
 console (`ERROR_ELEVATION_REQUIRED`). To see the unelevated behaviour, run the build through
-the runtime instead: `dotnet out\TrayMon.dll --once`. Unelevated, the `sensor driver` line reads
+the runtime instead: `dotnet out\TrayMonN\portable\TrayMonN.dll --once`. Unelevated, the `sensor driver` line reads
 `loaded, but reads no temperatures without an elevated token` — the library opens without
 elevation and reads nothing; `UNAVAILABLE` means it did not open at all, and says why.
 
@@ -654,7 +655,7 @@ the "Диагностика…" (diagnostics) menu item, which stays on the mach
 
 ## Uninstalling
 
-The **"Удалить TrayMon…"** menu item lists what will go, offers a checkbox for `TrayMon.json` and
+The **"Удалить регистрацию…"** menu item lists what will go, offers a checkbox for `TrayMon.json` and
 two buttons named after the action. (It used to be Yes / No / Cancel, where "No" also uninstalled
 — it only meant "keep TrayMon.json".) Only our own things are removed: the scheduled task if it
 starts **this** copy, the desktop shortcut if it points at it, and the tray positions keyed by
@@ -671,7 +672,7 @@ is shared by every installation, so an existing task that starts another file is
 without asking.
 
 **Watching only starts at logon** — the task fires on it, so after an unattended reboot nothing runs
-until somebody logs in. That is why TrayMon writes Information events "запущен" (started, with the
+until somebody logs in. That is why TrayMonN writes Information events "запущен" (started, with the
 version and the number of icons on) and "остановлен" (stopped, the end of a session included) to the
 Application log: external monitoring can alarm on "no start event after the boot", which silence
 alone cannot tell apart from "all is well". The start event also tries the channel at once.
@@ -701,7 +702,7 @@ inside `TrayNotify\IconStreams`, which the program does not touch and says so.
   come from LibreHardwareMonitor 0.9.4, which loads the WinRing0 1.2.0 driver. Microsoft lists
   that driver as vulnerable (CVE-2020-14979: the device is created with no restricting DACL, so
   any process gets MSR, I/O port and physical memory access), so HVCI blocks it on recent
-  Windows 11 and Defender may quarantine the file. TrayMon narrows the device's DACL right after
+  Windows 11 and Defender may quarantine the file. TrayMonN narrows the device's DACL right after
   the driver loads — the diagnostics window says whether that worked — and reports `BLOCKED`
   when the driver is loaded but reads nothing. Only LibreHardwareMonitor ≥ 0.9.5 with PawnIO
   closes this completely; that is a new installation prerequisite and a measurement of its own,

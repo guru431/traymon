@@ -9,7 +9,8 @@ obj/
 out/
 output/
 .tmp/
-rust/target/
+TrayMonR/target/
+tests/TrayMon.Tests/TestResults/
 *.user
 
 # runtime files, not part of the source

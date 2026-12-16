@@ -10,7 +10,7 @@
 - TrayMon дешевле HWiNFO64 + AIDA64: **0.52 % ядра против 15.8 % и 13.7 %** (17 иконок, 120 с).
   Правка, которая это съедает, обессмысливает проект: новый источник данных или более частый
   опрос обсуждается только вместе с замером.
-- `out\TrayMon.exe --once` печатает цену каждого источника: `cost, ms (cold / warm)`. Прогонять
+- `out\TrayMonN\portable\TrayMonN.exe --once` печатает цену каждого источника: `cost, ms (cold / warm)`. Прогонять
   до и после любой правки сенсоров. По холодному числу сборки не сравнивают; тёплое — первое
   приближение, решение — по процессу целиком.
 - Перерисовка и вызовы в оболочку дороже сбора. Правка отрисовки — только с
@@ -35,7 +35,7 @@
   намеренно.
 - Второй экземпляр отбирает значки у первого, поэтому он запрещён мьютексом
   `Local\TrayMon.SingleInstance` (кроме `--measure`).
-- **GUID выдаёт только `GuidPool` ([Pure.cs](src/Pure.cs)) — по ключу источника, не по индексу.**
+- **GUID выдаёт только `GuidPool` ([Pure.cs](shared/Pure.cs)) — по ключу источника, не по индексу.**
   Все десять пулов и любое новое семейство — через него. Источники режутся по числу слотов только
   в пуле: `Take(...)` и `Math.Min(count, ...)` в датчиках запрещены.
 - Раздача записана: `IGuidStore` → секция `Slots` в `TrayMon.json`, `Release()` запись удаляет,
@@ -191,7 +191,7 @@
   Состояние — `Autostart.State` (одно действие без аргументов, `Enabled`, интерактивный
   запуск с повышением, logon-триггер текущей учётной записи); галочка
   меняется после успешной операции и повторного чтения.
-- `Environment.ProcessPath` — не путь к программе (при `dotnet TrayMon.dll` это `dotnet.exe`).
+- `Environment.ProcessPath` — не путь к программе (при `dotnet TrayMonN.dll` это `dotnet.exe`).
   `Autostart.ExePath` ищет apphost; без него установочные действия отказываются.
 - Внешние программы — по полному пути (`%SystemRoot%\System32\notepad.exe`); `nvml.dll` — через
   `NativeLibrary.SetDllImportResolver`, который при ненахождении **бросает**, а не возвращает
@@ -239,28 +239,29 @@
 | свободное место (`SpaceEveryMs`) | 300 с | `Spawn` |
 | диски за RAID (`RaidEveryMs`) | 600 с | `Spawn` |
 
-Код в `src/`: `Program.cs` — `--once` и `TrayApp` (тики, слоты, меню, окна, форматирование);
+Код TrayMonN в `TrayMonN/`: `Program.cs` — `--once` и `TrayApp` (тики, слоты, меню, окна, форматирование);
 `Pure.cs` — логика без железа под тестами (`GuidPool` + `IGuidStore`, `Stats`, `Alarm`, `Scale`,
 `Format`, `Csv`, `Redactor`, `StorageTemperature`); `TrayIcons.cs` — отрисовка и `Shell_NotifyIcon`;
 датчики — `PerfSensors.cs` (PDH), `Sensors.cs` (память, батарея, место, NVML, LHM), `DiskSensor.cs`,
 `HddSensor.cs` (`smartctl -j`), `UpsSensor.cs` (SNMP, PowerNet MIB вручную); `WindowsLog.cs` —
 журнал приложений; `Config.cs` — `TrayMon.json`; `Autostart.cs` — задача, ярлык, проверка прав.
 
-Автозапуск — задача планировщика, которую создаёт сама программа из своего меню. Это часть
-продукта: внешнего реестра задач здесь нет, и заводить его не нужно.
+Автозапуск — задача планировщика. Меню программы и установщик Rust создают её через общую
+проверку `Autostart`, которая подтверждает права на папку и принадлежность задачи.
 
 ## Сборка и проверка
 
-Для [версии на Rust](rust/README.md) из корня проекта в PowerShell
+Для [TrayMonR](TrayMonR/README.md) из корня проекта в PowerShell
 
 ```powershell
-.\rust\Build.ps1
-.\rust\Build.ps1 -WithProvider
-.\rust\Test.ps1 -Filter hysteresis
-.\rust\Test.ps1
-.\rust\Test.ps1 -Full
-cargo fmt --manifest-path rust\Cargo.toml --check
-cargo clippy --manifest-path rust\Cargo.toml --all-targets --locked -- -D warnings
+.\TrayMonR\Build.ps1
+.\TrayMonR\Build.ps1 -WithProvider
+.\TrayMonR\Build.ps1 -Installer
+.\TrayMonR\Test.ps1 -Filter hysteresis
+.\TrayMonR\Test.ps1
+.\TrayMonR\Test.ps1 -Full
+cargo fmt --manifest-path TrayMonR\Cargo.toml --check
+cargo clippy --manifest-path TrayMonR\Cargo.toml --all-targets --locked -- -D warnings
 ```
 
 `Test.ps1` ограничивает время тестового процесса 30 секундами после компиляции.
@@ -268,10 +269,10 @@ cargo clippy --manifest-path rust\Cargo.toml --all-targets --locked -- -D warnin
 публикуется в отдельной папке. Обе версии используют одни GUID и мьютекс.
 
 ```powershell
-dotnet publish src/TrayMon.csproj -c Release -o out
-out\TrayMon.exe --once                    # из консоли, открытой ОТ АДМИНИСТРАТОРА
-out\TrayMon.exe --once --icons --ticks 3  # плюс несколько тиков слоя иконок
-dotnet out\TrayMon.dll --once             # то же без прав: манифест берётся у dotnet.exe
+dotnet publish TrayMonN/TrayMonN.csproj -c Release -o out/TrayMonN/portable
+out\TrayMonN\portable\TrayMonN.exe --once                    # из консоли, открытой ОТ АДМИНИСТРАТОРА
+out\TrayMonN\portable\TrayMonN.exe --once --icons --ticks 3  # плюс несколько тиков слоя иконок
+dotnet out\TrayMonN\portable\TrayMonN.dll --once             # то же без прав: манифест берётся у dotnet.exe
 dotnet test tests/TrayMon.Tests/TrayMon.Tests.csproj --blame-hang --blame-hang-timeout 30s
 sh tools/Test-GitHooks.sh                 # секрет-хуки, во временных репозиториях
 ```
@@ -289,7 +290,7 @@ sh tools/Test-GitHooks.sh                 # секрет-хуки, во врем
 - `sensor driver: loaded` — библиотека открылась, а не «читает»; для второго есть `BLOCKED`.
 - `LibreHardwareMonitorLib` — только из NuGet: DLL из FanControl собрана под netstandard2.0 и
   зовёт перегрузку `Mutex`, которой в .NET 8 нет.
-- Свойства в `TrayMon.csproj` — решения, у каждого причина комментарием; не чистить как шаблон.
+- Свойства в `TrayMonN.csproj` — решения, у каждого причина комментарием; не чистить как шаблон.
   `InvariantGlobalization=true`: ICU нет, числа — только через `CultureInfo.InvariantCulture`.
   `<Version>` поднимается при выпуске вместе с `FileVersion` и `InformationalVersion`.
 
