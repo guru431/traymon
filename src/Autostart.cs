@@ -594,7 +594,7 @@ foreach (var shortcut in new[] { ShortcutPath, Path.Combine(Path.GetDirectoryNam
 	/// above to ancestors would declare %ProgramFiles%\TrayMon unsafe on every machine.
 	/// </summary>
 	private const FileSystemRights DangerousAbove =
-		FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
+		FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
 		FileSystemRights.TakeOwnership;
 
 	/// <summary>
@@ -847,6 +847,7 @@ foreach (var shortcut in new[] { ShortcutPath, Path.Combine(Path.GetDirectoryNam
 		foreach (FileSystemAccessRule rule in rules)
 		{
 			if (rule.AccessControlType != AccessControlType.Allow) continue;
+			if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
 			if ((rule.FileSystemRights & dangerous) == 0) continue;
 			if (rule.IdentityReference is not SecurityIdentifier sid || Trusted(sid)) continue;
 			who = Describe(sid);

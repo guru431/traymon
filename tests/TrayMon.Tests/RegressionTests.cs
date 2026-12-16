@@ -2,6 +2,8 @@ using System.Collections;
 using System.Drawing;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using TrayMon;
 using Xunit;
 
@@ -392,6 +394,54 @@ public sealed class RegressionTests
 		Assert.NotNull(Autostart.ExternalRefusal(safe, writable));
 		Assert.Null(Autostart.ExternalRefusal(safe, safe));
 		Assert.Null(Autostart.ExternalRefusal(writable, unknown));
+	}
+
+	[Fact]
+	public void InstallationChecksDeleteOnTheAncestorItself()
+	{
+		const AccessControlSections access = AccessControlSections.Access;
+		using var current = WindowsIdentity.GetCurrent();
+		var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+		var parent = Directory.CreateTempSubdirectory("traymon-acl-");
+		try
+		{
+			var install = parent.CreateSubdirectory("install");
+			var parentBefore = parent.GetAccessControl(access).GetSecurityDescriptorSddlForm(access);
+			var installBefore = install.GetAccessControl(access).GetSecurityDescriptorSddlForm(access);
+			var readOnly = $"D:P(A;;0x1200a9;;;{current.User.Value})";
+			try
+			{
+				SetDacl(parent, readOnly);
+				SetDacl(install, readOnly);
+				var baseline = Autostart.CheckFolder(install.FullName);
+				Assert.Null(baseline.Error);
+
+				SetDacl(parent, $"{readOnly}(A;OICIIO;SD;;;{users.Value})");
+				Assert.Equal(baseline, Autostart.CheckFolder(install.FullName));
+
+				SetDacl(parent, $"{readOnly}(A;;SD;;;{users.Value})");
+				var result = Autostart.CheckFolder(install.FullName);
+				Assert.Null(result.Error);
+				Assert.True(result.Writable);
+				Assert.EndsWith(parent.FullName, result.Who);
+			}
+			finally
+			{
+				SetDacl(parent, parentBefore);
+				SetDacl(install, installBefore);
+			}
+		}
+		finally
+		{
+			parent.Delete(recursive: true);
+		}
+
+		static void SetDacl(DirectoryInfo dir, string sddl)
+		{
+			var acl = new DirectorySecurity();
+			acl.SetSecurityDescriptorSddlForm(sddl, access);
+			dir.SetAccessControl(acl);
+		}
 	}
 
 	[Fact]

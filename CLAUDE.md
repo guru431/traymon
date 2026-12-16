@@ -181,8 +181,9 @@
 
 - Автозапуск — COM `Schedule.Service` строкой XML, без файлов. Задача создаётся только из папки,
   недоступной на запись обычному пользователю: `Autostart.InstallUnsafe` обходит всех предков до
-  корня тома (у них маска уже: `DeleteSubdirectoriesAndFiles`, `ChangePermissions`,
+  корня тома (у них маска уже: `Delete`, `DeleteSubdirectoriesAndFiles`, `ChangePermissions`,
   `TakeOwnership`) и сами файлы (exe, DLL рядом, `TrayMon.json`, указанный в нём smartctl).
+  Запись ACL с флагом `InheritOnly` учитывается на тех папках, где наследованное право действует.
   Непрочитанный ACL запрещает. Владельца «Диагностика…» показывает, но не блокирует: папки —
   `Autostart.OwnerOf`, файлов того же списка — `ForeignOwners` (только не административных).
 - Задача и ярлык принадлежат установке: `Enable` не перезаписывает чужую задачу без

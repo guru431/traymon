@@ -565,11 +565,12 @@ There is no installer: one executable plus a few DLLs.
 **Put it in `%ProgramFiles%\TrayMon`, not in a profile folder.** Autostart is a scheduled
 task running elevated with no UAC prompt, so a folder an ordinary user can write to would
 mean any process of that user could replace the executable and inherit those rights. The
-program checks the folder permissions **and those of every folder above it** — renaming
-`D:\Tools\TrayMon` out of the way is no harder than replacing a file inside it — **and the files
-themselves**: the executable, every DLL beside it, `TrayMon.json`, and the `smartctl.exe` that
-file can point at. A file inside a well-protected folder can carry its own permissive ACL, and
-the external tool is started with our token. **The same goes for where a path really leads:** a
+program checks the folder permissions **and those of every folder above it**. The `Delete`
+permission on a parent folder allows it to be renamed with the protected installation inside.
+The check covers **the files themselves**, including the executable, every DLL beside it,
+`TrayMon.json`, and the `smartctl.exe` that file can point at. A file inside a well-protected folder
+can carry its own permissive ACL, and the external tool is started with our token.
+**The same goes for where a path really leads:** a
 junction or a symbolic link in it (`D:\Apps` → `E:\Shared\tools`) used to be checked by the path as
 written, and the real folder by nobody; a path that cannot be resolved counts as unchecked. The task is refused when write access is open to
 anyone but administrators — **and when the permissions could not be read at all**, because a check
