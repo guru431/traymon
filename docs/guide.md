@@ -332,7 +332,8 @@ somebody had deliberately silenced.
 - `Theme` — `light`, `dark` or `null` (system colours), shared by windows and menus. Windows high
   contrast takes priority; native colour and message dialogs use the system theme.
 - `Net.NotPhysical` — **a custom list replaces the built-in one entirely**, which is why it is
-  spelled out in full above. An empty list restores the built-in filters; empty `Net.Include`
+  spelled out in full above. See [`NetSettings.BuiltInNotPhysical`](../shared/Config.cs) for the defaults.
+  An empty list restores the built-in filters. An empty `Net.Include`
   clears the exceptions. Blank entries are discarded. `Net.Include` is the way to keep a VPN
   or a virtual adapter you do watch without rewriting that list; `Net.Bandwidth` gives the percentage a figure to divide by
   where the driver leaves `Current Bandwidth` empty or where a Wi-Fi link rate is not a capacity;
@@ -541,7 +542,7 @@ when `explorer.exe` is busiest, cost the icons their GUIDs for the whole session
 and is exclusive to that icon. A second launch offers to open the existing instance's
 summary in the same Windows session, then exits.
 
-**Do not change or renumber the GUIDs in `Program.cs`.** Windows keeps the icon's position
+**Do not change or renumber the GUIDs in [`Program.cs`](../TrayMonN/Program.cs).** Windows keeps the icon's position
 against the pair "path to exe + GUID". A restart of `explorer.exe` is handled: the shell
 broadcasts `TaskbarCreated` and the icons register again.
 
@@ -593,7 +594,7 @@ RAID controller.
 dotnet publish TrayMonN/TrayMonN.csproj -c Release -o out/TrayMonN/portable
 out\TrayMonN\portable\TrayMonN.exe --once            # from an ELEVATED console
 out\TrayMonN\portable\TrayMonN.exe --once --icons    # plus one tick of the icon layer
-dotnet test tests/TrayMon.Tests/TrayMon.Tests.csproj
+dotnet test tests/TrayMon.Tests/TrayMon.Tests.csproj --blame-hang --blame-hang-timeout 30s
 ```
 
 The manifest asks for `requireAdministrator`, so `--once` will not start from an ordinary

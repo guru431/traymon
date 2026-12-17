@@ -10,8 +10,8 @@
 *.csproj text eol=crlf
 *.manifest text eol=crlf
 
-# PowerShell must be CRLF *and* keep its BOM (see CLAUDE.md): PS 5.1 reads a
-# BOM-less file as CP1251 and mangles non-ASCII.
+# Keep CRLF for PowerShell. Use UTF-8 with BOM for non-ASCII scripts because
+# Windows PowerShell 5.1 reads BOM-less files in the system ANSI code page.
 *.ps1 text eol=crlf
 
 # CMD batch files must be CRLF — with LF ends cmd.exe misparses multi-line
