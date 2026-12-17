@@ -449,11 +449,9 @@ public sealed class GpuSensor : IDisposable
 
 	static GpuSensor()
 	{
-		// Where nvml.dll comes from, spelled out. The default probing order starts with the
-		// folder the executable is in, and this process holds an elevated token: a DLL dropped
-		// next to TrayMon.exe would be loaded in preference to the driver's own. The NVIDIA
-		// installer puts the library in System32, so that is looked at first; the fallback to
-		// default probing is kept because older drivers only place it under Program Files.
+		// Probe System32 first, then NVIDIA Corporation\NVSMI under Program Files for older
+		// driver installs. Both paths are absolute so an elevated process can load the driver
+		// library without searching its application directory.
 		try
 		{
 			NativeLibrary.SetDllImportResolver(typeof(GpuSensor).Assembly, (name, _, _) =>

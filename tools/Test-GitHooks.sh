@@ -286,5 +286,38 @@ for operation in --batch blob; do
   check "pre-push: failed cat-file $operation reports the read failure" 0 "$rc"
 done
 
+# The ignore rules cover ordinary staging and the hook covers forced staging.
+# Include a nested path that Git quotes when reporting names in the index.
+cp "$hooks/../.gitignore" "$repo/.gitignore"
+mkdir -p "$repo/settings" "$repo/журнал"
+set -- TrayMon.json.0123456789abcdef0123456789abcdef.tmp \
+  settings/TrayMon.json.123.456.conflict \
+  settings/TrayMon.json.123.456.rollback \
+  TrayMon.csv.1 'журнал/TrayMon.csv.old' 'журнал/TrayMon.csv.old.2'
+for runtime do
+  printf 'local state\n' > "$repo/$runtime"
+  rc=0
+  git -C "$repo" add -- "$runtime" >/dev/null 2>&1 || rc=$?
+  check "git add: $runtime is ignored" 1 "$rc"
+done
+git -C "$repo" add -f -- "$@"
+rc=0
+output=$(git -C "$repo" -c core.quotePath=true commit -q -m 'add runtime copies' 2>&1) || rc=$?
+check 'pre-commit: forced runtime copies block the commit' 1 "$rc"
+reported=$(printf '%s\n' "$output" | awk -F/ '/^  / { sub(/^  /, "", $NF); sub(/"$/, "", $NF); print $NF }')
+for runtime do
+  rc=0
+  printf '%s\n' "$reported" | grep -Fxq -- "${runtime##*/}" || rc=$?
+  check "pre-commit: $runtime is reported" 0 "$rc"
+done
+git -C "$repo" reset -q
+
+printf '{}\n' > "$repo/TrayMon.json.example"
+printf 'sample\n' > "$repo/TrayMon.csv.example"
+git -C "$repo" add -- TrayMon.json.example TrayMon.csv.example
+rc=0
+git -C "$repo" commit -q -m 'add example files' >/dev/null 2>&1 || rc=$?
+check 'pre-commit: example files are accepted' 0 "$rc"
+
 echo "passed $passed, failed $failed"
 [ "$failed" -eq 0 ]

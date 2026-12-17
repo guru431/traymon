@@ -435,19 +435,11 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	private const int RaidEveryMs = 600000;      // spawns smartctl.exe; HDD temperature drifts slowly
 
 	/// <summary>
-	/// How old a published reading may be before its icons stop counting as alive. The background
-	/// readers publish a snapshot and a timestamp; the UI thread used to re-mark a slot as seen on
-	/// every tick from whatever was in the cache, so a reader that hung — which is exactly what the
-	/// running flag protects against, and therefore exactly what stops new attempts — kept showing
-	/// hours-old numbers in normal colours. Two periods plus the slowest timeout here.
+	/// The age limit for a published snapshot is twice the longer of the reader period and
+	/// the current timer interval, plus 30 seconds. A tick may still see the previous snapshot
+	/// while its background reader runs. The age limit lets a stalled reader's icons go stale
+	/// even when the last snapshot is still in the cache.
 	/// </summary>
-	/// <remarks>
-	/// Two periods <b>or two ticks</b>, whichever is longer. A family looks at the snapshot in the
-	/// same tick that sent its reader off, so what it sees is the one from the tick before — a whole
-	/// interval old. With TickMs above 42 s the CPU temperature and the fans were never fresh: the
-	/// icons sat grey with "опрос не завершился", and with them every overheating and standstill
-	/// alarm, while both README versions promise a raised TickMs delays detection by a tick at most.
-	/// </remarks>
 	private long MaxAgeMs(int periodMs) => 2L * Math.Max(periodMs, Interval) + 30000;
 
 	/// <summary>The timer's interval right now — raised while the session is idle.</summary>

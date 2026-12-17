@@ -57,12 +57,16 @@ fi
 # `git add -f` could still stage them — TrayMon.json/csv carry this machine's
 # disk serials, SMART attributes and drive model names, and bin/obj/out hold
 # compiled copies of whatever was in the tree at build time.
+# Git can append a closing quote to reported paths with unusual characters.
 if [ -n "$added" ]; then
   arts=$(printf '%s\n' "$added" \
-    | grep -iE '(^|/)(bin/|obj/|out/|TrayMon\.(json|csv)(\.bad)?$|smartctl\.exe$|drivedb\.h$)' || true)
+    | grep -iE \
+      -e '(^|/)(bin/|obj/|out/|smartctl\.exe$|drivedb\.h$)' \
+      -e '(^|/)TrayMon\.json(\.bad|\.[^/]*\.(tmp|conflict|rollback))?"?$' \
+      -e '(^|/)TrayMon\.csv(\.bad|\.1|\.old(\.[^/]*)?)?"?$' || true)
   if [ -n "$arts" ]; then
     echo "BLOCKED: build output / runtime state staged (gitignored; use --no-verify only if truly intended):"
-    printf '  %s\n' $arts
+    printf '%s\n' "$arts" | awk '{ print "  " $0 }'
     fail=1
   fi
 fi

@@ -16,7 +16,13 @@ tests/TrayMon.Tests/TestResults/
 # runtime files, not part of the source
 TrayMon.json
 TrayMon.json.bad
+TrayMon.json.*.tmp
+TrayMon.json.*.conflict
+TrayMon.json.*.rollback
 TrayMon.csv
+TrayMon.csv.1
+TrayMon.csv.old
+TrayMon.csv.old.*
 smartctl.exe
 drivedb.h
 

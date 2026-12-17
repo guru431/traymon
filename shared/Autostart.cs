@@ -563,10 +563,9 @@ dynamic actions = definition.Actions;
 	}
 
 	/// <summary>
-	/// Why the last permission check could not be carried out, if it could not. The check itself
-	/// fails open — refusing autostart because an ACL was unreadable would be worse than the risk
-	/// — but a security check that quietly did not happen must at least be visible, so this is
-	/// shown in the diagnostics window and next to the confirmation.
+	/// Why the last permission check on this thread could not establish the permissions.
+	/// Enable refuses to create the autostart task when the check reports an error, and
+	/// diagnostics show the reason.
 	/// </summary>
 	[field: ThreadStatic]
 	public static string LastCheckError { get; private set; }
@@ -643,8 +642,8 @@ dynamic actions = definition.Actions;
 		}
 		catch (Exception ex)
 		{
-			// Cannot read the ACL — do not stand in the user's way over a check that failed,
-			// but do not pretend it passed either.
+			// The return value reports observed write access. Keep the error for callers
+			// that require proof that the folder is protected.
 			LastCheckError = ex.GetType().Name + ": " + ex.Message;
 			return false;
 		}

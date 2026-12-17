@@ -405,7 +405,7 @@ public sealed class Config : IGuidStore
 	private byte[] _fileVersion;
 	private Dictionary<string, Dictionary<string, string>> _slotsAtRead = new();
 	internal bool FromFile => _fileVersion is not null;
-	internal Action BeforeReplace;
+	internal Action BeforeReplace { get; set; }
 
 	/// <summary>Write time of the file this object was read from, so an edit made behind our
 	/// back can be noticed instead of being silently overwritten.</summary>
