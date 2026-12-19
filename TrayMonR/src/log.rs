@@ -16,7 +16,10 @@ use std::{
     sync::{Arc, mpsc},
     thread,
 };
-use windows_sys::Win32::System::EventLog::*;
+use windows_sys::Win32::{
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+    System::EventLog::*,
+};
 const HEADER: &str = "time;id;value;unit;severity;status;measured_at;level";
 
 fn register() -> Result<(), String> {
@@ -189,6 +192,19 @@ fn regular(p: &Path) -> io::Result<u64> {
         Err(e) => Err(e),
     }
 }
+fn archive(path: &Path) -> io::Result<()> {
+    let mut backup = suffix(path, ".old");
+    let mut i = 0;
+    loop {
+        match crate::atomic_file::move_new(path, &backup) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && backup.is_file() => {
+                i += 1;
+                backup = suffix(path, &format!(".old.{i}"));
+            }
+            result => return result,
+        }
+    }
+}
 fn append(batch: Batch) -> io::Result<()> {
     let Batch { path, max, rows } = batch;
     let mut size = regular(&path)?;
@@ -201,18 +217,23 @@ fn append(batch: Batch) -> io::Result<()> {
                 .read_line(&mut header)?;
         }
         if header.trim_start_matches('\u{feff}').trim_end() != HEADER {
-            let mut backup = suffix(&path, ".old");
-            let mut i = 0;
-            while backup.try_exists()? {
-                i += 1;
-                backup = suffix(&path, &format!(".old.{i}"));
-            }
-            crate::atomic_file::move_new(&path, &backup)?;
+            archive(&path)?;
             size = 0;
         } else if size + rows.len() as u64 > max {
             let older = suffix(&path, ".1");
             regular(&older)?;
-            fs::rename(&path, older)?;
+            if let Err(e) = fs::rename(&path, &older) {
+                // A reader holding .1 without delete sharing can cause either Windows error.
+                if matches!(
+                    e.raw_os_error().map(|n| n as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) && older.is_file()
+                {
+                    archive(&path)?;
+                } else {
+                    return Err(e);
+                }
+            }
             size = 0;
         }
     }
@@ -241,9 +262,32 @@ fn log_keeps_old_formats_and_rotates_before_exceeding_limit() {
     append(batch(first.len() as u64 + 1)).unwrap();
     assert_eq!(fs::read_to_string(&rolled).unwrap(), first);
     assert_eq!(fs::read_to_string(&path).unwrap(), first);
-    for f in [path, old, rolled] {
-        fs::remove_file(f).unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let held = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&rolled)
+        .unwrap();
+    let extra = suffix(&path, ".old.1");
+    let next = format!("{HEADER}\nnext\n");
+    let result = append(Batch {
+        rows: "next\n".into(),
+        ..batch(first.len() as u64 + 1)
+    });
+    drop(held);
+    let contents = [&path, &old, &rolled, &extra].map(fs::read_to_string);
+    for f in [path, old, rolled, extra] {
+        if f.exists() {
+            fs::remove_file(f).unwrap();
+        }
     }
+    result.unwrap();
+    let [current, legacy, previous, fallback] = contents.map(Result::unwrap);
+    assert_eq!(current, next);
+    assert_eq!(legacy, "old format\n");
+    assert_eq!(previous, first);
+    assert_eq!(fallback, first);
 }
 
 #[derive(Default)]

@@ -60,9 +60,9 @@ The summary scale is built so that **78 is any metric's own yellow threshold and
 red**, whatever those thresholds are set to. The number is in those arbitrary units, not a
 percentage of anything; the colour is taken straight from the worst state among the other icons,
 so the summary plate is always exactly the worst plate in the tray. Above 100 the number says by
-how much the red line has been passed. With nothing measurable to rank, the icon goes grey — "no
-alarms" over no data would not be true — and a source marked as expected that has fallen silent,
-or has not answered once since the start, is counted in its tooltip. The worst metric, "ПОРОГ
+how much the red line has been passed. A reading enters the ranking once its alert level is known.
+If none qualify, the summary shows a grey dash. Its tooltip counts missing required sources,
+including those that have never answered since startup. The worst metric, "ПОРОГ
 ПРЕВЫШЕН" and that count come first, the scale legend last: a tooltip is cut at 127 characters.
 
 Each icon has its own tooltip with the detail: gigabytes, percent and commit charge for RAM,
@@ -363,8 +363,10 @@ somebody had deliberately silenced.
   `level` includes hysteresis. Values −2, −1, 0, 1 and 2 mean unknown, missing, normal, warning
   and critical respectively. On a header change the old file moves to the first unused name
   among `.old`, `.old.1`, `.old.2` and so on.
-  **Floor** of 30 s, not a ceiling; the file rolls over to `.1` before exceeding `MaxMb`. Failed and refused batches are counted in
-  Diagnostics. Writes run on a
+  The shortest logging interval is 30 seconds. Before the file exceeds `MaxMb`, TrayMon moves it
+  to `.1`. If a reader blocks replacement of `.1`, the full file goes to the first free `.old`
+  or `.old.N` name. These extra copies remain on disk. Diagnostics counts failed and refused
+  batches. Writes run on a
   background thread, because on a network share it used to block the whole poll. The rule
   `smartctl.exe` follows applies here too: **with the program folder protected and the log sent to a
   folder an ordinary user can write to**, it is not written — an elevated process appends to and
@@ -458,6 +460,8 @@ actually 65 % busy.
 **The GPU goes through NVML, not through the sensor library.** One GPU update in
 LibreHardwareMonitor costs 68 ms against 4 ms in NVML, so `IsGpuEnabled = false` is assigned
 explicitly, with a comment, rather than left to the default.
+If one of several cards disappears, TrayMonN retries discovery. Once the remaining cards
+respond consistently, it checks the device count once a minute for a returning card.
 
 **Disk temperature comes from the storage driver, not from the sensor driver.**
 `IOCTL_STORAGE_QUERY_PROPERTY` with `StorageDeviceTemperatureProperty` (52, not 77 — one version
@@ -652,8 +656,8 @@ Deleting the executable alone is not enough
 The autostart checkbox reflects what the scheduler actually holds: the task must be enabled, carry
 an enabled logon trigger, belong to this account and start this file. A task with no action, a
 disabled one or somebody else's does not tick it, and the item's tooltip says which. The task name
-is shared by every installation, so an existing task that starts another file is never overwritten
-without asking.
+is shared by every installation. The menu asks for confirmation before replacing another copy's
+task. If the final check finds a different command for that task, open the menu again to review it.
 
 **Watching only starts at logon** — the task fires on it, so after an unattended reboot nothing runs
 until somebody logs in. That is why TrayMonN writes Information events "запущен" (started, with the

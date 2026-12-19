@@ -194,6 +194,7 @@ public sealed class BacklogTests
 		Assert.Contains("Свободно 1: — ГБ", report);
 		Assert.Contains("Сеть 1: — Мбит/с", report);
 		Assert.Equal(78, Scale.Score(0, 0, 75));
+		Assert.Equal(89, Scale.Score(37.5, 0, 75));
 		Assert.True(Scale.Score(0.001, 0, 75) > 78);
 		Assert.True(TrayApp.ParseThreshold("10,5", 100, out var value));
 		Assert.Equal(10.5, value);

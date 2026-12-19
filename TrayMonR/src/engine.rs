@@ -757,6 +757,8 @@ impl Engine {
 // arbitrary provider text out of every CLI mode, including tick differences.
 pub struct Redactor;
 impl Redactor {
+    pub const FOLDER_ERROR: &str = "Не удалось определить папку TrayMonR. Запуск отменён.\n";
+
     fn public_name(s: &crate::model::Slot) -> String {
         format!(
             "{} {} {}",

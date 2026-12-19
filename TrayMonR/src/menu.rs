@@ -49,10 +49,12 @@ fn caption(s: &str) -> Vec<u16> {
 
 impl Menu {
     fn item(&mut self, menu: HMENU, title: &str, checked: bool, action: Action) {
-        self.items.push(action);
         let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
         unsafe {
-            AppendMenuW(menu, flags, self.items.len(), caption(title).as_ptr());
+            if AppendMenuW(menu, flags, self.items.len() + 1, caption(title).as_ptr()) == 0 {
+                return;
+            }
+            self.items.push(action);
             if self.themed {
                 crate::theme::item(menu, title, checked, false);
             }
@@ -61,7 +63,13 @@ impl Menu {
     fn sub(&self, menu: HMENU, title: &str) -> HMENU {
         unsafe {
             let child = CreatePopupMenu();
-            AppendMenuW(menu, MF_POPUP, child as usize, caption(title).as_ptr());
+            if child.is_null() {
+                return child;
+            }
+            if AppendMenuW(menu, MF_POPUP, child as usize, caption(title).as_ptr()) == 0 {
+                DestroyMenu(child);
+                return null_mut();
+            }
             if self.themed {
                 crate::theme::item(menu, title, false, true);
             }

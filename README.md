@@ -26,7 +26,7 @@
 
 The yellow **82** warns that the GPU has passed its 80 °C threshold. The red **18** means only 18 GB are free on a 512 GB drive. One corner mark indicates a warning and two indicate a critical alert. The icons above are enlarged and labeled. Hover in the tray to see units and details.
 
-Prefer a single icon? Keep just the **summary**. It shows **ок** when all is well and tracks alerts even from hidden sensors. Click it to see which readings need attention first.
+Prefer a single icon? Keep just the **summary**. It tracks alerts even from hidden sensors and shows **ок** when all is well. A gray dash means there are no readings it can assess. Click it to see which readings need attention first.
 
 > Both editions have a Russian interface. This page includes the Russian menu labels so you can follow along. The screenshots use demo readings.
 
@@ -78,6 +78,8 @@ Choose one edition for **Windows 10 or 11 (x64)**. Both offline installers inclu
 1. Run `TrayMonR-<version>-Setup-x64.exe` or `TrayMonN-<version>-Setup-x64.exe`. Keep the default folder under `Program Files` if you want automatic startup at sign-in. To build an installer from source, see [Build](#build).
 2. Leave **Выбрать показатели при первом запуске** (choose readings on first launch) checked. Select the metrics you want beside the clock. If Windows hides them, drag them out of the tray overflow.
 3. To change the selection later, right-click an icon. In TrayMonR choose **Показывать значки…** (show icons). In TrayMonN choose **Показывать значки → Выбрать из списка…** (show icons → choose from list).
+
+If another installation already starts at sign-in, check the path before confirming a replacement in the menu. Approval applies only to the command shown.
 
 To switch editions, close TrayMon and copy `TrayMon.json` into the new program folder before starting it. Keep this file private. It can contain device serial numbers and SNMP settings. For an issue report, open **Программа → Диагностика…** (program → diagnostics) and preview the redacted copy.
 

@@ -24,14 +24,14 @@ internal static class SetupActions
         return 1;
     }
 
-    internal static string Enable(Config config, bool replace, string legacy = null)
+    internal static string Enable(Config config, string confirmedCommand = null, string legacy = null)
     {
         if (config.LoadError is not null) return "Не удалось прочитать TrayMon.json.";
         var tool = HddSensor.PathOf(config.Tools.Smartctl);
         foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory, Product.Name + ".Provider.*.json"))
             if (Autostart.UnsafeToRun(file, out _) || Autostart.LastCheckError is not null)
                 return "Не удалось подтвердить защиту настроек модуля датчиков.";
-        return Autostart.Enable(replace, File.Exists(tool) ? tool : config.Tools.Smartctl, out var why, legacy)
+        return Autostart.Enable(confirmedCommand, File.Exists(tool) ? tool : config.Tools.Smartctl, out var why, legacy)
             ? null : why ?? "Не удалось подтвердить автозапуск.";
     }
 
@@ -49,7 +49,7 @@ internal static class SetupActions
         var state = Autostart.StateFor(executable, legacy, out var command, out _);
         if (args[0].StartsWith("enable", StringComparison.Ordinal))
             return state == Autostart.TaskState.Ours && SamePath(command, executable)
-                ? null : Enable(Config.Read(), replace: false, legacy);
+                ? null : Enable(Config.Read(), legacy: legacy);
 
         if (state == Autostart.TaskState.Foreign && !SamePath(command, executable) && !SamePath(command, legacy))
             return null;

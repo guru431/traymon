@@ -2459,7 +2459,6 @@ private int _reloadAttempts;
 
 		IconSlot worst = null;
 		double top = double.MinValue;
-		var scored = 0;
 		var alarms = 0;
 		var uncertain = false;
 		slot.Waiting = false;
@@ -2488,14 +2487,15 @@ private int _reloadAttempts;
 				continue;
 			}
 
+			// A family can fail between Record and Show, before it assigns a level.
+			if (candidate.Level < Alarm.Normal) continue;
 			var score = Score(candidate);
 			if (score is null) continue;
-			scored++;
 			if (candidate.Level >= Alarm.Warning) alarms++;
 			// The colour follows the worst *level*, not a second hysteresis over the score: the
 			// two disagreed, so a CPU whose own plate was still red showed up as yellow here.
 			if (candidate.Level < worstLevel || (candidate.Level == worstLevel && score <= top)) continue;
-			worstLevel = Math.Max(Alarm.Normal, candidate.Level);
+			worstLevel = candidate.Level;
 			top = score.Value;
 			worst = candidate;
 		}
@@ -2503,24 +2503,24 @@ private int _reloadAttempts;
 		// Nothing measurable at all. Leaving the slot unmarked lets Fade() grey it with a reason,
 		// which is the honest answer: "тревог нет" over no data is the failure this program is
 		// written to avoid.
-		if (scored == 0)
+		_worstSource = worst;
+		if (worst is null)
 		{
 			slot.SeenTick = -1;
 			return;
 		}
-		_worstSource = worst;
 
 		Record(slot, top, top, unit: "усл. ед.");
 		var gaps = (slot.Waiting ? " · ожидание после сна" : "") +
 			(alarms > 1 ? $" · ещё тревог: {alarms - 1}" : "") + RequiredGaps();
-		if (worst?.Metric == UpsMetric && (_lastOnBattery == true && _r.Ups.OnBattery is null ||
+		if (worst.Metric == UpsMetric && (_lastOnBattery == true && _r.Ups.OnBattery is null ||
 			_shortRuntime && !_r.Ups.RunTimeMin.HasValue)) gaps += " · ИБП: неполный ответ";
 		if (uncertain) gaps += " · полоса неизвестна";
-		var caption = worst is null ? "" : ShortCaption(LabelOf(worst), Math.Max(10, 64 - gaps.Length));
-		if (worst is null || (worstLevel == Alarm.Normal && top < Scale.Yellow))
+		var caption = ShortCaption(LabelOf(worst), Math.Max(10, 64 - gaps.Length));
+		if (worstLevel == Alarm.Normal && top < Scale.Yellow)
 		{
 			Show(slot, _requiredMissing > 0 || uncertain ? "?" : "ок", top,
-				(worst is null ? "тревог нет" : $"худшее — {caption}, {Whole(top)} усл. ед.") + gaps,
+				$"худшее — {caption}, {Whole(top)} усл. ед." + gaps,
 				level: worstLevel);
 			return;
 		}
@@ -3064,6 +3064,20 @@ private string Tooltip(IconSlot slot)
 		Spawn(FlushLog, Cost.Log);
 	}
 
+	private static void ArchiveLog(string path)
+	{
+		for (var i = 0; ; i++)
+		{
+			var backup = i == 0 ? path + ".old" : path + ".old." + i;
+			if (File.Exists(backup)) continue;
+			try { File.Move(path, backup); return; }
+			catch (IOException ex) when ((ex.HResult & 0xffff) is 80 or 183 && File.Exists(backup))
+			{
+				// Another session claimed the name between Exists and Move.
+			}
+		}
+	}
+
 	private void FlushLog()
 	{
 		while (true)
@@ -3094,9 +3108,7 @@ private string Tooltip(IconSlot slot)
 					using (var reader = new StreamReader(batch.Path)) header = reader.ReadLine();
 					if (header != LogHeader)
 					{
-						var backup = batch.Path + ".old";
-						for (var i = 1; File.Exists(backup); i++) backup = batch.Path + ".old." + i;
-						File.Move(batch.Path, backup);
+						ArchiveLog(batch.Path);
 						length = 0;
 					}
 				}
@@ -3104,7 +3116,14 @@ private string Tooltip(IconSlot slot)
 				var bytes = Encoding.UTF8.GetByteCount(batch.Rows);
 				if (length > 0 && length + bytes > batch.Limit)
 				{
-					File.Move(batch.Path, batch.Path + ".1", overwrite: true);
+					var older = batch.Path + ".1";
+					try { File.Move(batch.Path, older, overwrite: true); }
+					catch (Exception ex) when ((ex.HResult & 0xffff) is 5 or 32 && File.Exists(older))
+					{
+						// Windows can report access denied when a reader holds .1 without delete sharing.
+						// Only the move is retried, before any rows have been appended.
+						ArchiveLog(batch.Path);
+					}
 					length = 0;
 				}
 
@@ -4094,7 +4113,7 @@ bool CanHide()
 
 		// A task under the shared name that starts another file belongs to another installation,
 		// and taking it over disables that one. Asked, not done silently.
-		var replace = false;
+		string confirmedCommand = null;
 		if (Autostart.State(out var command, out _) == Autostart.TaskState.Foreign)
 		{
 			var answer = MessageBox.Show(
@@ -4102,10 +4121,10 @@ bool CanHide()
 				"Это другая установка или другая учётная запись. Перезаписать её?",
 				"TrayMonN · автозапуск", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
 			if (answer != DialogResult.Yes) return Autostart.IsEnabled;
-			replace = true;
+			confirmedCommand = command;
 		}
 
-		if (Autostart.Enable(replace, _config.Tools?.Smartctl, out var error))
+		if (Autostart.Enable(confirmedCommand, _config.Tools?.Smartctl, out var error))
 		{
 			Info("TrayMonN будет запускаться при входе в Windows.");
 			return Autostart.IsEnabled;
@@ -4354,7 +4373,13 @@ bool CanHide()
 		var current = CatchUpWithFile();
 		if (_order.Any(s => s.Settings.Enabled && s.Guid != Guid.Empty)) return;
 
-		var first = _order.FirstOrDefault(s => s.Icon is not null) ?? _order.First(s => s.Guid != Guid.Empty);
+		var first = _order.FirstOrDefault(s => s.Guid != Guid.Empty && s.Icon is not null)
+			?? _order.FirstOrDefault(s => s.Guid != Guid.Empty);
+		if (first is null)
+		{
+			_lastTickError = "Нет значка с GUID для меню. Повторная проверка на следующем тике.";
+			return;
+		}
 		Own(first).Enabled = true;
 		// Not over a file caught half-written: the icon is on in memory, and the reload that
 		// follows the finished edit brings this check round again if it still hides them all.

@@ -31,9 +31,31 @@ use windows_sys::Win32::{
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+fn executable_folder(exe: std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let mut path = exe.ok()?;
+    (path.is_absolute() && path.pop()).then_some(path)
+}
 fn folder() -> &'static Path {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| std::env::current_exe().unwrap().parent().unwrap().into())
+    HOME.get_or_init(|| {
+        // The provider, settings and log all use this directory with the app's
+        // token. The working directory is never a safe substitute.
+        if let Some(path) = executable_folder(std::env::current_exe()) {
+            return path;
+        }
+        let error = engine::Redactor::FOLDER_ERROR;
+        if std::env::args_os().skip(1).any(|arg| {
+            matches!(
+                arg.to_string_lossy().to_ascii_lowercase().as_str(),
+                "--once" | "--measure" | "--setup"
+            )
+        }) {
+            output(error);
+        } else {
+            menu::info(null_mut(), error);
+        }
+        std::process::exit(1)
+    })
 }
 fn program_files() -> Option<PathBuf> {
     let mut buf = [0; 260];

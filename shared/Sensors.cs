@@ -416,10 +416,11 @@ public sealed class GpuSensor : IDisposable
 		public uint Fans = 1;
 	}
 
-	private readonly List<Card> _cards = new();
+	private List<Card> _cards = new();
 	private bool _ready;
 	private int _lostStreak;
 	private readonly HashSet<string> _knownCards = new(StringComparer.Ordinal);
+	private long _probeCountAt = long.MaxValue;
 
 	/// <summary>
 	/// When the next attempt to bring NVML up is allowed. A separate piece of state from the error
@@ -516,11 +517,13 @@ public sealed class GpuSensor : IDisposable
 		try { NvmlShutdown(); } catch (Exception) { /* nothing was up */ }
 	}
 
-	private bool Enumerate()
+	private bool Enumerate(bool probe = false)
 	{
-		_cards.Clear();
 		if (NvmlGetCount(out var count) != 0) count = 1;
-		for (var i = 0u; i < Math.Min(count, MaxCards); i++)
+		count = Math.Min(count, MaxCards);
+		if (probe && count <= _cards.Count) return false;
+		var cards = new List<Card>();
+		for (var i = 0u; i < count; i++)
 		{
 			if (NvmlGetHandle(i, out var device) != 0) continue;
 			var card = new Card
@@ -533,8 +536,11 @@ public sealed class GpuSensor : IDisposable
 			// Asked once: a card with three fans reports the stopped one only if all of them are
 			// looked at, and the count does not change while the driver is loaded.
 			if (NvmlGetNumFans(device, out var fans) == 0 && fans is > 0 and <= 8) card.Fans = fans;
-			_cards.Add(card);
+			cards.Add(card);
 		}
+		// During a probe keep working handles if some indices still cannot be opened.
+		if (probe && cards.Count <= _cards.Count) return false;
+		_cards = cards;
 		return _cards.Count > 0;
 	}
 
@@ -627,7 +633,18 @@ public sealed class GpuSensor : IDisposable
 			}
 			if (lost > 0 || cards.Count == 0) _lostStreak++;
 			else { _lostStreak = 0; LastError = null; }
-			if ((_lostStreak >= 3 || identified < _knownCards.Count) && _now() >= _retryAt) Restart();
+			var missing = identified < _knownCards.Count;
+			if ((_lostStreak >= 3 || missing) && _now() >= _retryAt)
+			{
+				Restart();
+				if (missing && _ready)
+				{
+					// Give a partial enumeration one retry, then learn the new set from the
+					// next poll. A removed card must not restart its healthy neighbour forever.
+					_knownCards.Clear();
+					_probeCountAt = _retryAt;
+				}
+			}
 		}
 		catch (Exception ex)
 		{
@@ -653,6 +670,13 @@ public sealed class GpuSensor : IDisposable
 
 	private List<GpuReading> ReadCards()
 	{
+		// Unlike the Rust reader we cache handles. Keep looking for a returning card
+		// after a confirmed removal without tearing down NVML on each probe.
+		if (_now() >= _probeCountAt)
+		{
+			_probeCountAt = _now() + ReinitEveryMs;
+			Enumerate(probe: true);
+		}
 		var readings = new List<GpuReading>(_cards.Count);
 		foreach (var card in _cards) readings.Add(ReadCard(card));
 		return readings;

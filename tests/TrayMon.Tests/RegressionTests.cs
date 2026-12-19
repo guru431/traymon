@@ -49,6 +49,34 @@ internal sealed class TrayState
 public sealed class RegressionTests
 {
 	[Fact]
+	public void SummarySkipsAReadingWhoseFamilyStoppedBeforeAssigningItsLevel()
+	{
+		var state = new TrayState();
+		var source = state.Slot("cpu");
+		state.Call("Record", source, 80d, 80d, "%", state.Now);
+		// Tick still calls ShowWorst if a family throws between Record and Show.
+		state.Call("ShowWorst");
+		var summary = state.Find("worst");
+		Assert.Equal(-1L, TrayState.Get(summary, "SeenTick"));
+		Assert.Null(TrayState.Get(summary, "LastValue"));
+		state.Call("Show", source, "80", 80d, "", "", null);
+		state.Call("ShowWorst");
+		Assert.Same(source, TrayState.Get(state.App, "_worstSource"));
+		Assert.Equal(Alarm.Warning, TrayState.Get(summary, "Level"));
+	}
+
+	[Fact]
+	public void MissingTrayGuidsLeaveSettingsAloneUntilTheNextTick()
+	{
+		var state = new TrayState();
+		var slot = state.Slot("free.Z:", "FreeMetric");
+		TrayState.Set(slot, "Guid", Guid.Empty);
+		state.Call("EnsureSomethingVisible");
+		Assert.Empty(state.Config.Icons);
+		Assert.NotNull(TrayState.Get(state.App, "_lastTickError"));
+	}
+
+	[Fact]
 	public void RaidRediscoveryForgetsRemovedPortsButKeepsSleepingPresentDisks()
 	{
 		var stage = 0;
@@ -619,6 +647,31 @@ public sealed class RegressionTests
 	}
 
 	[Fact]
+	public void BusyRotationTargetKeepsTheOldFilesAndWritesTheBatchOnce()
+	{
+		var folder = Directory.CreateTempSubdirectory("TrayMon-Csv-");
+		try
+		{
+			var state = new TrayState();
+			var file = Path.Combine(folder.FullName, "trail.csv");
+			const string header = "time;id;value;unit;severity;status;measured_at;level\n";
+			var full = header + new string('x', 55);
+			File.WriteAllText(file, full);
+			File.WriteAllText(file + ".old", "legacy");
+			File.WriteAllText(file + ".1", "in use");
+			var type = typeof(TrayApp).GetNestedType("LogBatch", BindingFlags.NonPublic);
+			using (File.OpenRead(file + ".1"))
+				state.Call("EnqueueLog", Activator.CreateInstance(type, file, 100L, "next-row\n"));
+			Assert.Equal(0, TrayState.Get(state.App, "_logFailed"));
+			Assert.Equal(header + "next-row\n", File.ReadAllText(file));
+			Assert.Equal("in use", File.ReadAllText(file + ".1"));
+			Assert.Equal("legacy", File.ReadAllText(file + ".old"));
+			Assert.Equal(full, File.ReadAllText(file + ".old.1"));
+		}
+		finally { folder.Delete(recursive: true); }
+	}
+
+	[Fact]
 	public void FailedCsvRotationAndHeaderRepairLeaveOriginalsIntact()
 	{
 		var folder = Directory.CreateTempSubdirectory("TrayMon-Csv-");
@@ -652,6 +705,28 @@ public sealed class RegressionTests
 			Assert.Equal(header + "\nnext-row\n", File.ReadAllText(file));
 		}
 		finally { folder.Delete(recursive: true); }
+	}
+
+	[Fact]
+	public void AutostartConsentOnlyCoversTheCommandShownByTheMenu()
+	{
+		const string current = @"C:\Example\TrayMonR.exe";
+		const string legacy = @"C:\Example\TrayMon.exe";
+		var task = new FakeTask();
+		task.Definition.Actions.Add(new FakeAction { Path = legacy });
+		task.Definition.Triggers.Add(new FakeTrigger());
+		Autostart.TaskState Inspect(string exe) =>
+			Autostart.InspectTask(task, exe, user => user == "fixture", out _, out _);
+
+		// Only the installer's explicit legacy path can identify the old binary as ours.
+		Assert.Equal(Autostart.TaskState.Ours, Inspect(legacy));
+		Assert.True(Autostart.CanEnable(Inspect(legacy), legacy, null));
+		Assert.Equal(Autostart.TaskState.Foreign, Inspect(current));
+		Assert.False(Autostart.CanEnable(Inspect(current), legacy, null));
+		Assert.True(Autostart.CanEnable(Inspect(current), legacy, legacy));
+		Assert.False(Autostart.CanEnable(Inspect(current), legacy, @"C:\Other\TrayMonR.exe"));
+		Assert.False(Autostart.CanEnable(Autostart.TaskState.Broken, legacy, legacy));
+		Assert.False(Autostart.CanEnable(Autostart.TaskState.Unreadable, legacy, legacy));
 	}
 
 	[Fact]
@@ -746,6 +821,32 @@ public sealed class RegressionTests
 		state.Call("ShowWorst");
 		Assert.Equal(2, state.Events.Count);
 		Assert.Contains(";ups;;%;100.0;ok;", state.App.CsvRows(DateTimeOffset.UnixEpoch));
+	}
+
+	[Fact]
+	public void StableSmallerGpuSetStopsRestartingAfterRediscovery()
+	{
+		var clock = 0L;
+		var restarts = 0;
+		var a = new GpuReading(0, "A", 10, 40, null, null, 10, 1, 10) { Key = "abcdef01" };
+		var b = a with { Index = 1, Name = "B", Key = "abcdef02" };
+		var cards = new List<GpuReading> { a, b };
+		using var sensor = new GpuSensor(() => cards, () => restarts++, () => clock);
+		var snapshot = new Readings();
+		sensor.Read(snapshot);
+		cards = new() { b };
+		for (var i = 0; i < 5; i++)
+		{
+			clock += 60_000;
+			sensor.Read(snapshot);
+			Assert.Equal(b, Assert.Single(snapshot.Gpus));
+		}
+		Assert.Equal(1, restarts);
+		cards = new() { a, b };
+		sensor.Read(snapshot);
+		cards = new() { a };
+		sensor.Read(snapshot);
+		Assert.Equal(2, restarts);
 	}
 
 	[Fact]

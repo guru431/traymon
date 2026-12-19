@@ -266,18 +266,20 @@ dynamic actions = definition.Actions;
 	public static bool PointsElsewhere(out string command) =>
 		State(out command, out _) == TaskState.Foreign && command is not null;
 
-	/// <param name="replaceForeign">
-	/// True when the user has been shown that the existing task starts another file, or belongs to
-	/// another account, and has agreed to take it over. One task name is shared by every
-	/// installation and every user, so a second copy used to overwrite the first one's task in
-	/// silence.
+	internal static bool CanEnable(TaskState state, string command, string confirmedCommand) =>
+		state is TaskState.None or TaskState.Ours or TaskState.Disabled ||
+		state == TaskState.Foreign && !string.IsNullOrEmpty(command) && command == confirmedCommand;
+
+	/// <param name="confirmedCommand">
+	/// The exact command the user agreed to replace, or null. Check it against the task
+	/// read after the installation checks, since another copy can change the task meanwhile.
 	/// </param>
 	/// <param name="smartctl">Configured path to smartctl.exe, exactly as <c>--once</c> and the
 	/// diagnostics window check it. Leaving it out here meant the one place that actually grants
 	/// the elevation checked less than the two places that only report on it: a smartctl.exe
 	/// redirected by TrayMon.json into a folder anybody can write gets our elevated token on the
 	/// first RAID poll.</param>
-	public static bool Enable(bool replaceForeign, string smartctl, out string error, string legacyExecutable = null)
+	public static bool Enable(string confirmedCommand, string smartctl, out string error, string legacyExecutable = null)
 	{
 		error = null;
 		if (ExePath is null) { error = NoApphost; return false; }
@@ -307,10 +309,9 @@ dynamic actions = definition.Actions;
 		}
 
 		var state = StateFor(ExePath, legacyExecutable, out var command, out var reason);
-		if (state is TaskState.Unreadable or TaskState.Broken) { error = reason; return false; }
-		if (state == TaskState.Foreign && !replaceForeign)
+		if (!CanEnable(state, command, confirmedCommand))
 		{
-			error =
+			error = state != TaskState.Foreign ? reason :
 				$"Существующая задача автозапуска открывает {command ?? "другую программу"}.\n" +
 				"Это другая установка или другая учётная запись. Перезаписав задачу,\n" +
 				"вы отключите автозапуск той копии.";

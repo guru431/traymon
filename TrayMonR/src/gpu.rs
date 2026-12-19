@@ -268,7 +268,17 @@ impl GpuReader {
         } else {
             0
         };
-        now >= self.retry && (self.failures >= 3 || identified < self.known.len())
+        if now < self.retry {
+            return false;
+        }
+        if identified < self.known.len() {
+            // Retry discovery once per change. poll() enumerates devices on every
+            // read, so a returning card is still visible without repeated restarts.
+            self.known
+                .retain(|key| rows.iter().any(|card| card.kind == Gpu && card.key == *key));
+            return true;
+        }
+        self.failures >= 3
     }
     pub fn poll(&mut self, now: u64) -> Vec<Reading> {
         if self.nvml.is_none() && now >= self.retry {

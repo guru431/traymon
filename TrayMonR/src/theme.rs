@@ -97,6 +97,10 @@ pub fn begin_menu(hwnd: HWND, theme: Option<&str>) -> bool {
     palette(hwnd).is_some()
 }
 pub fn item(menu: HMENU, title: &str, checked: bool, submenu: bool) {
+    let count = unsafe { GetMenuItemCount(menu) };
+    if count <= 0 {
+        return;
+    }
     let index = CAPTIONS.with_borrow_mut(|v| {
         v.push(Caption {
             label: wide(title),
@@ -112,8 +116,8 @@ pub fn item(menu: HMENU, title: &str, checked: bool, submenu: bool) {
         dwItemData: index,
         ..Default::default()
     };
-    unsafe {
-        SetMenuItemInfoW(menu, (GetMenuItemCount(menu) - 1) as u32, 1, &info);
+    if unsafe { SetMenuItemInfoW(menu, (count - 1) as u32, 1, &info) } == 0 {
+        CAPTIONS.with_borrow_mut(Vec::pop);
     }
 }
 

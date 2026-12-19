@@ -33,6 +33,17 @@ fn update(m: &mut Monitor, c: &mut Config, at: u64, row: Reading) {
 }
 
 #[test]
+fn application_paths_require_an_absolute_executable_with_a_parent() {
+    assert!(executable_folder(Err(std::io::ErrorKind::NotFound.into())).is_none());
+    assert!(executable_folder(Ok("TrayMonR.exe".into())).is_none());
+    assert!(executable_folder(Ok(r"C:\".into())).is_none());
+    assert_eq!(
+        executable_folder(Ok(r"C:\Example\TrayMonR.exe".into())),
+        Some(PathBuf::from(r"C:\Example"))
+    );
+}
+
+#[test]
 fn a_threshold_edit_neither_enables_paused_alerts_nor_overwrites_the_other_threshold() {
     let path = Settings::new("edited_threshold");
     path.write(r#"{"Icons":{"cpu":{"Alerts":false,"Crit":80}}}"#);
@@ -229,6 +240,9 @@ fn one_lost_card_and_fan_channel_pairing() {
     }
     assert!(!reader.needs_restart(&[a(), b(Some(12.))], 16000));
     assert!(reader.needs_restart(&[a()], 20000));
+    assert!(!reader.needs_restart(&[a()], 80000));
+    assert!(!reader.needs_restart(&[a(), b(Some(12.))], 84000));
+    assert!(reader.needs_restart(&[b(Some(12.))], 144000));
     assert_eq!(
         gpu::fan_summary(&[(Some(0), Some(0)), (Some(1300), Some(48))]),
         (Some(0), Some(48), false)
@@ -624,6 +638,9 @@ fn thresholds_validate_and_invert_before_storage() {
     assert_eq!(v[1].1, 75.);
     assert!(panel::thresholds(Free, Gigabytes, "20", "30").is_none());
     assert!(panel::thresholds(Free, Gigabytes, "", "15").is_some());
+    let gb = panel::thresholds(Free, Gigabytes, "1000000", "500").unwrap();
+    assert_eq!(gb, [("WarnGb", json!(1e6)), ("CritGb", json!(500.))]);
+    assert!(panel::thresholds(Free, Gigabytes, "1000001", "500").is_none());
 }
 #[test]
 fn free_space_hysteresis_and_units() {
@@ -735,6 +752,9 @@ fn native_panels_share_values_and_public_output_excludes_private_data() {
     let mut engine = engine::Engine::new(true, false);
     engine.cfg = path.open();
     let tray = tray::Tray::new(null_mut(), true);
+    let blank = tray::sample("", Normal, 0, None, 16);
+    assert!(!blank.is_null());
+    unsafe { DestroyIcon(blank) };
     let mut d = Reading::new(Disk, "Hidden@DeviceKey", Some(46.));
     d.detail = "DiagnosticOnly".to_owned();
     update(&mut engine.monitor, &mut engine.cfg, 1000, d);
@@ -912,6 +932,23 @@ fn native_panels_share_values_and_public_output_excludes_private_data() {
                 "{expected}: {rows:?}"
             );
         }
+        let id = "free.D:";
+        engine
+            .cfg
+            .change(id, &[("WarnGb", json!(500.)), ("CritGb", json!(250.))])
+            .unwrap();
+        let mut editor = Panel::open(
+            View::Change(id.into(), menu::Edit::Gigabytes),
+            &engine,
+            &tray,
+        )
+        .unwrap();
+        assert_eq!(read(&editor), "500");
+        unsafe { SetDlgItemTextW(editor.window, 101, wide("200").as_ptr()) };
+        assert!(editor.command(1, &mut engine, &tray));
+        let saved = path.open();
+        assert_eq!(saved.doc["Icons"][id]["WarnGb"], 500.);
+        assert_eq!(saved.doc["Icons"][id]["CritGb"], 200.);
         let p = Panel::open(View::Uninstall, &engine, &tray).unwrap();
         assert_eq!(p.send(panel::SETTINGS, BM_GETCHECK, 0, 0), 0);
         let mut p = Panel::open(View::Ranked, &engine, &tray).unwrap();
@@ -933,6 +970,7 @@ fn check_themed_menu(window: windows_sys::Win32::Foundation::HWND) {
     } // Windows high contrast takes precedence.
     unsafe {
         let menu = CreatePopupMenu();
+        theme::item(menu, "Нет пункта", false, false);
         let text = "Оформление…";
         assert_ne!(AppendMenuW(menu, MF_CHECKED, 1, wide(text).as_ptr()), 0);
         theme::item(menu, text, true, false);
@@ -943,6 +981,7 @@ fn check_themed_menu(window: windows_sys::Win32::Foundation::HWND) {
         };
         assert_ne!(GetMenuItemInfoW(menu, 0, 1, &mut info), 0);
         assert_ne!(info.fType & MFT_OWNERDRAW, 0);
+        assert_eq!(info.dwItemData, 1);
         let mut size = MEASUREITEMSTRUCT {
             CtlType: ODT_MENU,
             itemData: info.dwItemData,

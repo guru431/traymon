@@ -103,10 +103,8 @@ internal static class TrayApp
                 return Autostart.Disable(out var note) && !Autostart.IsEnabled ? "Автозапуск выключен." : note;
             if (action == "enable")
             {
-                var replace = request.TryGetProperty("replace", out var previous) &&
-                    Autostart.State(out var command, out _) == Autostart.TaskState.Foreign &&
-                    previous.GetString() == command;
-                return SetupActions.Enable(config, replace) ?? "Автозапуск включён.";
+                var confirmed = request.TryGetProperty("replace", out var previous) ? previous.GetString() : null;
+                return SetupActions.Enable(config, confirmed) ?? "Автозапуск включён.";
             }
             return null;
         }
