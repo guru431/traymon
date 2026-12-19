@@ -74,8 +74,29 @@ git -C "$repo" add b.txt
 rc=0
 ( cd "$repo" && git commit -q -m "add b" ) >/dev/null 2>&1 || rc=$?
 check "pre-commit: token in staged content is refused" 1 "$rc"
+mkdir -p "$repo/nested"
+rc=0
+git -C "$repo/nested" commit -q -m "add b from nested" >/dev/null 2>&1 || rc=$?
+check "pre-commit: commit from a subdirectory scans the whole index" 1 "$rc"
+rc=0
+( cd "$repo/nested" && sh "$hooks/pre-commit" ) >/dev/null 2>&1 || rc=$?
+check "pre-commit: direct invocation from a subdirectory also scans the whole index" 1 "$rc"
 git -C "$repo" reset -q
 rm -f "$repo/b.txt"
+
+printf 'sensitive\n' > "$repo/nested/с пробелом.key"
+printf '\000binary' > "$repo/nested/с пробелом.bin"
+git -C "$repo" add -f -- "nested/с пробелом.key" "nested/с пробелом.bin"
+rc=0
+output=$(git -C "$repo" -c core.quotePath=true commit -q -m 'add files with spaces' 2>&1) || rc=$?
+check "pre-commit: sensitive and binary files with spaces are refused" 1 "$rc"
+for ext in key bin; do
+  rc=0
+  printf '%s\n' "$output" | grep -Fxq "  nested/с пробелом.$ext" || rc=$?
+  check "pre-commit: a .$ext path with spaces stays on one line" 0 "$rc"
+done
+git -C "$repo" reset -q
+rm -f "$repo/nested/с пробелом.key" "$repo/nested/с пробелом.bin"
 
 # 4) A token in a hook file other than _scan.sh is refused too.
 mkdir -p "$repo/.githooks"

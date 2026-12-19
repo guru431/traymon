@@ -27,14 +27,16 @@ fail=0
 # exempted everything under it: `foo.example.bar/id_rsa` sailed through the
 # filename check entirely. A template is a file named `<something>.example`,
 # never a file that merely lives under such a directory.
-added=$(git diff --cached --name-only --diff-filter=ACMR || true)
+# Git's default quoting adds a trailing double quote to non-ASCII names,
+# which also prevents the extension checks from matching a final .key or .pem.
+added=$(git -c core.quotePath=false diff --cached --no-relative --name-only --diff-filter=ACMR)
 if [ -n "$added" ]; then
   bad=$(printf '%s\n' "$added" \
     | grep -iE '(^|/)(\.env(\..+)?$|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|id_rsa|id_ed25519|id_dsa|vault\.env|\.sanitize-patterns$)' \
     | awk -F/ '{ b = tolower($NF); if (b !~ /\.example$/) print }' || true)
   if [ -n "$bad" ]; then
     echo "BLOCKED: refusing to commit sensitive file(s):"
-    printf '  %s\n' $bad
+    printf '%s\n' "$bad" | awk '{ print "  " $0 }'
     fail=1
   fi
 fi
@@ -43,12 +45,12 @@ fi
 # binary blobs as "-<TAB>-<TAB><path>"; text files report numeric add/del counts.
 # Note: grep ERE does not portably treat \t as a tab, so use a literal tab.
 tab=$(printf '\t')
-binstat=$(git diff --cached --numstat --diff-filter=A 2>/dev/null || true)
+binstat=$(git -c core.quotePath=false diff --cached --no-relative --numstat --diff-filter=A)
 if [ -n "$binstat" ]; then
   binfiles=$(printf '%s\n' "$binstat" | grep -E "^-${tab}-${tab}" | cut -f3- || true)
   if [ -n "$binfiles" ]; then
     echo "BLOCKED: binary file staged, use --no-verify if intentional:"
-    printf '  %s\n' $binfiles
+    printf '%s\n' "$binfiles" | awk '{ print "  " $0 }'
     fail=1
   fi
 fi
@@ -77,7 +79,8 @@ fi
 # Scan only ADDED lines (leading '+', minus the '+++' file header): a commit that
 # REMOVES a leaked value (e.g. untracking bench/results) must not be blocked by
 # the secret it is deleting — only newly INTRODUCED secrets matter.
-diff_content=$(git diff --cached --unified=0 -- . ':(exclude).githooks/_scan.sh' 2>/dev/null || git diff --cached --unified=0)
+# Git runs hooks at the root, but a manual invocation can start in a subdirectory.
+diff_content=$(git diff --cached --no-relative --unified=0 -- ':/' ':(top,exclude).githooks/_scan.sh')
 added_content=$(printf '%s\n' "$diff_content" | grep '^+' | grep -v '^+++' || true)
 
 # 2+3) Secret formats and the personal denylist. Both live in .githooks/_scan.sh
