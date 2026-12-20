@@ -66,17 +66,6 @@ public sealed class RegressionTests
 	}
 
 	[Fact]
-	public void MissingTrayGuidsLeaveSettingsAloneUntilTheNextTick()
-	{
-		var state = new TrayState();
-		var slot = state.Slot("free.Z:", "FreeMetric");
-		TrayState.Set(slot, "Guid", Guid.Empty);
-		state.Call("EnsureSomethingVisible");
-		Assert.Empty(state.Config.Icons);
-		Assert.NotNull(TrayState.Get(state.App, "_lastTickError"));
-	}
-
-	[Fact]
 	public void RaidRediscoveryForgetsRemovedPortsButKeepsSleepingPresentDisks()
 	{
 		var stage = 0;

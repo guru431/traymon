@@ -55,6 +55,18 @@ public sealed class ConfigTests : IDisposable
 	}
 
 	[Fact]
+	public void MissingTrayGuidsLeaveSettingsAloneUntilTheNextTick()
+	{
+		var state = new TrayState();
+		var slot = state.Slot("free.Z:", "FreeMetric");
+		TrayState.Set(slot, "Guid", Guid.Empty);
+		state.Call("EnsureSomethingVisible");
+		Assert.Empty(state.Config.Icons);
+		Assert.False(File.Exists(Config.Path));
+		Assert.NotNull(TrayState.Get(state.App, "_lastTickError"));
+	}
+
+	[Fact]
 	public void InitialReloadPreservesVisibilityAndOpeningCreatesTheCurrentFile()
 	{
 		var state = new TrayState();
