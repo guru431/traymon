@@ -107,3 +107,7 @@ For **portable builds**, run one command and keep all the files in the resulting
 - In Russian · [TrayMonR packages and controls](TrayMonR/README.md) · [TrayMonN installation](TrayMonN/README.md) · [Design notes](docs/design-notes.md) · [Measuring CPU use](docs/measuring.md)
 
 TrayMon is available under the [MIT license](LICENSE).
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
