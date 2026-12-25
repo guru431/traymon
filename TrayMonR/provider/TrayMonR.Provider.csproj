@@ -5,6 +5,9 @@
     <TargetFramework Condition="'$(TrayMonInstaller)' == 'true'">net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseAppHost>false</UseAppHost>
+    <StartupHookSupport>false</StartupHookSupport>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <DebugType>embedded</DebugType>
     <RollForward>LatestMajor</RollForward>
     <InvariantGlobalization>true</InvariantGlobalization>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>

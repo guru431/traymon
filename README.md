@@ -79,7 +79,11 @@ Choose one edition for **Windows 10 or 11 (x64)**. Both offline installers inclu
 2. Leave **Выбрать показатели при первом запуске** (choose readings on first launch) checked. Select the metrics you want beside the clock. If Windows hides them, drag them out of the tray overflow.
 3. To change the selection later, right-click an icon. In TrayMonR choose **Показывать значки…** (show icons). In TrayMonN choose **Показывать значки → Выбрать из списка…** (show icons → choose from list).
 
+In either edition, right-click a row or press **Shift+F10** to configure that reading. The summary switches between groups and severity. [Moving to another computer](docs/guide.md#moving-to-another-computer) and [finding hidden icons](docs/guide.md#if-icons-are-missing) cover changes in hardware and tray layout.
+
 If another installation already starts at sign-in, check the path before confirming a replacement in the menu. Approval applies only to the command shown.
+
+For `Tools.Smartctl` and `Log.Path`, use a full path or a path relative to the program folder. Updates and removal leave other accounts’ startup tasks intact.
 
 To switch editions, close TrayMon and copy `TrayMon.json` into the new program folder before starting it. Keep this file private. It can contain device serial numbers and SNMP settings. For an issue report, open **Программа → Диагностика…** (program → diagnostics) and preview the redacted copy.
 

@@ -198,6 +198,14 @@ on the summary icon it is ordered by severity), "poll now" — and everything ab
 lives in "Программа ▸": start with Windows, desktop shortcut, open and re-read the settings file,
 diagnostics, about, uninstall. Then "Выход".
 
+In the icon list, select a row and click **Настроить выбранный…** or press Shift+F10, the Menu key
+or Ctrl+Enter. Right-clicking a row opens the same settings. In the summary, **По группам** groups
+the readings and **По остроте состояния** puts the most urgent ones first.
+
+Traffic on a link with unknown bandwidth keeps the adapter's colour. Its load percentage is unavailable.
+A required adapter still reports loss and recovery. A missing required device keeps its place in
+the summary even if every tray position is already assigned.
+
 Thresholds are not offered where there is nothing to set: fans alarm only on standing still,
 volumes and uptime never alarm at all, and the summary icon's colour is the worst plate's. Switching
 threshold alarms off keeps the configured limits and notification preferences, and suspends
@@ -378,9 +386,14 @@ somebody had deliberately silenced.
 For editor hints, add `"$schema": "./TrayMon.schema.json"` to the JSON object. The schema
 ships next to the executable.
 
-**An edit to the file is picked up automatically** on the first poll after the file stops
-changing (a few seconds at the built-in interval, longer at a raised one); "Перечитать настройки"
-does it at once. The UPS address, the smartctl path, the adapter filter, `TickMs` and the sensor
+Use a full path or a path relative to the program folder for `Tools.Smartctl` and `Log.Path`.
+A drive without a root separator or a root separator without a drive is ambiguous and prevents loading.
+An invalid `Theme`, `Ink`, `Stall` or `Color` falls back to its default and appears in diagnostics.
+Use exactly six hexadecimal digits after `#` for the colour.
+
+TrayMonN picks up an edit on the first poll after the file stops changing. TrayMonR waits one second
+after the last file notification. **Перечитать настройки** reloads immediately.
+The UPS address, the smartctl path, the adapter filter, `TickMs` and the sensor
 profile only take effect on restart. A change from the menu rewrites the file whole — but re-reads
 it first when it was edited from outside, and carries only the one setting being changed onto the
 fresh copy, not the icon's whole entry. Auto-reload never moves an unreadable file aside: `.bad` is
@@ -559,9 +572,10 @@ task running elevated with no UAC prompt, so a folder an ordinary user can write
 mean any process of that user could replace the executable and inherit those rights. The
 program checks the folder permissions **and those of every folder above it**. The `Delete`
 permission on a parent folder allows it to be renamed with the protected installation inside.
-The check covers **the files themselves**, including the executable, every DLL beside it,
-`TrayMon.json`, and the `smartctl.exe` that file can point at. A file inside a well-protected folder
-can carry its own permissive ACL, and the external tool is started with our token.
+The check includes inheritable permissions on future files, the executable, neighbouring DLLs,
+runtime and provider files, `TrayMon.json` and the configured or bundled `smartctl.exe`.
+An update or uninstall leaves foreign and modified tasks in place. Reinstallation accepts saved
+settings, conflict backups and rotated copies of the default CSV log.
 **The same goes for where a path really leads:** a
 junction or a symbolic link in it (`D:\Apps` → `E:\Shared\tools`) used to be checked by the path as
 written, and the real folder by nobody; a path that cannot be resolved counts as unchecked. The task is refused when write access is open to
@@ -669,13 +683,41 @@ Tray positions live in `HKCU\Control Panel\NotifyIconSettings`, which is a **Win
 mechanism; Windows 10 and Server 2019–2022 keep the same state in an undocumented binary blob
 inside `TrayNotify\IconStreams`, which the program does not touch and says so.
 
+## Moving to another computer
+
+TrayMon detects the hardware at startup. Copy your settings only if the destination needs them.
+Keep the `Slots` table to retain assignments for devices with matching keys.
+
+| Missing component | What to expect |
+|---|---|
+| Hyper-V counter | The regular processor counter is used. |
+| NVIDIA driver | GPU load, memory, temperature and fan readings are unavailable. |
+| Elevated sensor access | CPU temperature and NVMe wear may be unavailable. Disk temperatures can still work. |
+| Laptop battery | The battery icon is omitted. |
+| `smartctl.exe` or a supported RAID controller | No disks behind RAID are discovered. |
+| UPS agent | A required UPS shows the reason for the missing reading. A previously responding UPS turns grey if replies stop. |
+
+For AMD and Intel processors the reader looks for the package temperature, then Core Max, Tctl or Tdie,
+then the hottest CPU sensor. Disks, volumes, fans, adapters and GPUs are discovered automatically.
+An optional fan appears after it first spins. The first Super I/O header is labelled as the CPU fan
+by convention. Rename it in the menu if the board uses a different connection.
+
+## If icons are missing
+
+1. Open the overflow beside the clock and drag the icons you want onto the taskbar.
+2. Launch TrayMon again to open the existing instance's summary. If there is no prompt, check Task Manager.
+3. After Explorer restarts, TrayMon registers its icons again. Restart TrayMon if they do not return.
+4. Hover over a grey dash to read the reason for the missing value.
+5. Open **Программа → Диагностика…** and check the CPU counter, driver, UPS replies, smartctl path
+   and available icon positions. TrayMon keeps a final icon available for the menu.
+
 ## Limitations
 
 - Windows and x64 only
 - Three- and four-digit values are drawn in a smaller font. There are no five-digit ones: the
   unit moves up a step and the caption says so — free space in TB past 1000 GB, the network in
-  Gbit/s past 10000 Mbit/s, volume throughput in GB/s past 10000 MB/s. A fifth font size exists as
-  a backstop; a five-digit number used to be clipped at both ends
+  Gbit/s past 10000 Mbit/s, volume throughput in GB/s past 10000 MB/s. A fourth font size
+  accommodates five characters if needed.
 - Limits: 4 graphics cards, 4 disks, 4 disks behind RAID, 8 fans, 8 volumes, 8 free-space
   icons, 8 network adapters — one per prepared GUID. Anything beyond that gets no icon, and
   the diagnostics window says so

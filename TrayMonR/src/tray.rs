@@ -2,12 +2,9 @@ use crate::{
     config::{Config, name},
     engine::Engine,
     model::{Alarm, Event, Slot},
-    now, wide,
+    now,
 };
-use std::{
-    collections::BTreeMap,
-    ptr::{null, null_mut},
-};
+use std::{collections::BTreeMap, ptr::null_mut};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -61,7 +58,14 @@ pub fn ink_color(ink: Option<&str>) -> Option<u32> {
         _ => None,
     }
 }
-pub fn sample(text: &str, level: Alarm, color: u32, ink: Option<u32>, side: i32) -> HICON {
+pub fn sample(
+    canvas: &mut Option<Canvas>,
+    text: &str,
+    level: Alarm,
+    color: u32,
+    ink: Option<u32>,
+    side: i32,
+) -> HICON {
     Face {
         text: text.into(),
         level,
@@ -69,7 +73,7 @@ pub fn sample(text: &str, level: Alarm, color: u32, ink: Option<u32>, side: i32)
         ink,
         side,
     }
-    .draw()
+    .draw(canvas)
 }
 
 pub fn color(s: &Slot, cfg: &Config) -> u32 {
@@ -91,7 +95,11 @@ struct Face {
 
 impl Face {
     fn new(s: &Slot, cfg: &Config, side: i32) -> Self {
-        let bg = plate(s.level, color(s, cfg));
+        let bg = if s.level == Alarm::Unknown && s.live() {
+            color(s, cfg)
+        } else {
+            plate(s.level, color(s, cfg))
+        };
         let ink = ink_color(name(&s.settings(cfg)["Ink"]));
         Self {
             text: s.text(),
@@ -102,8 +110,48 @@ impl Face {
         }
     }
 
-    fn draw(&self) -> HICON {
-        let n = self.side;
+    fn draw(&self, cache: &mut Option<Canvas>) -> HICON {
+        if cache.as_ref().is_none_or(|c| c.side != self.side) {
+            *cache = Canvas::new(self.side);
+        }
+        let Some(canvas) = cache else {
+            return null_mut();
+        };
+        canvas.render(self)
+    }
+}
+
+pub struct Canvas {
+    side: i32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    mask: HBITMAP,
+    raw: *mut u32,
+    fonts: BTreeMap<i32, HFONT>,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteDC(self.dc);
+            for &font in self.fonts.values() {
+                DeleteObject(font);
+            }
+            DeleteObject(self.mask);
+            DeleteObject(self.bitmap);
+        }
+    }
+}
+
+fn transparent(x: i32, y: i32, n: i32) -> bool {
+    x.min(n - 1 - x) + y.min(n - 1 - y) < n / 12
+}
+
+impl Canvas {
+    fn new(n: i32) -> Option<Self> {
+        if !(1..=128).contains(&n) {
+            return None;
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -116,47 +164,86 @@ impl Face {
             },
             ..Default::default()
         };
-        let ink = self.ink.unwrap_or_else(|| auto_ink(self.bg));
         let mut raw = null_mut();
         // A top-down 32-bit DIB gives GDI and the alpha pass the same row order.
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             if dc.is_null() {
-                return null_mut();
+                return None;
             }
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut raw, null_mut(), 0);
             if bitmap.is_null() {
                 DeleteDC(dc);
-                return null_mut();
+                return None;
             }
+            // Monochrome bitmap rows are WORD-aligned, most significant bit first.
+            let stride = ((n + 15) / 16 * 2) as usize;
+            let mut bits = [0_u8; 2048];
+            for y in 0..n {
+                for x in 0..n {
+                    if transparent(x, y, n) {
+                        bits[y as usize * stride + x as usize / 8] |= 0x80 >> (x % 8);
+                    }
+                }
+            }
+            let mask = CreateBitmap(n, n, 1, 1, bits.as_ptr().cast());
+            if mask.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                side: n,
+                dc,
+                bitmap,
+                mask,
+                raw: raw.cast(),
+                fonts: BTreeMap::new(),
+            })
+        }
+    }
+
+    fn render(&mut self, face: &Face) -> HICON {
+        let n = self.side;
+        let (dc, bitmap, mask, raw) = (self.dc, self.bitmap, self.mask, self.raw);
+        let ink = face.ink.unwrap_or_else(|| auto_ink(face.bg));
+        unsafe {
             let previous = SelectObject(dc, bitmap);
             let len = (n * n) as usize;
-            std::slice::from_raw_parts_mut(raw.cast::<u32>(), len).fill(self.bg);
+            std::slice::from_raw_parts_mut(raw.cast::<u32>(), len).fill(face.bg);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, rgb(ink));
-            let text = wide(&self.text);
-            let family = wide("Segoe UI");
+            let mut text = [0u16; 32];
+            copy(&mut text, &face.text);
+            let count = text.iter().position(|&c| c == 0).unwrap_or(text.len()) as i32;
             let mut height = n * 9 / 10;
             loop {
-                let font = CreateFontW(
-                    -height,
-                    0,
-                    0,
-                    0,
-                    700,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET as u32,
-                    0,
-                    0,
-                    NONANTIALIASED_QUALITY as u32,
-                    0,
-                    family.as_ptr(),
-                );
+                let font = *self.fonts.entry(height).or_insert_with(|| {
+                    CreateFontW(
+                        -height,
+                        0,
+                        0,
+                        0,
+                        700,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET as u32,
+                        0,
+                        0,
+                        NONANTIALIASED_QUALITY as u32,
+                        0,
+                        windows_sys::w!("Segoe UI"),
+                    )
+                });
+                if font.is_null() {
+                    self.fonts.remove(&height);
+                    SelectObject(dc, previous);
+                    return null_mut();
+                }
                 let old = SelectObject(dc, font);
                 let mut size = SIZE::default();
-                GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size);
+                GetTextExtentPoint32W(dc, text.as_ptr(), count, &mut size);
                 let fit = size.cx <= n || height <= n / 3;
                 if fit {
                     let mut rect = RECT {
@@ -174,7 +261,6 @@ impl Face {
                     );
                 }
                 SelectObject(dc, old);
-                DeleteObject(font);
                 if fit {
                     break;
                 }
@@ -185,28 +271,24 @@ impl Face {
             for (i, pixel) in pixels.iter_mut().enumerate() {
                 let (x, y) = (i as i32 % n, i as i32 / n);
                 let corner = n / 4;
-                if (self.level >= Alarm::Warning && n - 1 - x + y < corner)
-                    || (self.level >= Alarm::Critical && x + n - 1 - y < corner)
-                {
-                    *pixel = ink;
-                } else if x.min(n - 1 - x) + y.min(n - 1 - y) < n / 12 {
+                if transparent(x, y, n) {
                     *pixel = 0;
                     continue;
+                }
+                if (face.level >= Alarm::Warning && n - 1 - x + y < corner)
+                    || (face.level >= Alarm::Critical && x + n - 1 - y < corner)
+                {
+                    *pixel = ink;
                 }
                 *pixel |= 0xff000000;
             }
             SelectObject(dc, previous);
-            let mask = CreateBitmap(n, n, 1, 1, null());
-            let icon = CreateIconIndirect(&ICONINFO {
+            CreateIconIndirect(&ICONINFO {
                 fIcon: 1,
                 hbmColor: bitmap,
                 hbmMask: mask,
                 ..Default::default()
-            });
-            DeleteObject(mask);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            icon
+            })
         }
     }
 }
@@ -249,15 +331,23 @@ fn rect(hwnd: HWND, id: u8, guid: bool) -> Option<RECT> {
 }
 fn size(hwnd: HWND, id: u8, guid: bool) -> i32 {
     unsafe {
-        let window = rect(hwnd, id, guid)
-            .map(|r| {
-                WindowFromPoint(POINT {
-                    x: r.left + 1,
-                    y: r.top + 1,
-                })
-            })
-            .unwrap_or(hwnd);
-        let dpi = GetDpiForWindow(window);
+        let mut dpi = 0;
+        if let Some(r) = rect(hwnd, id, guid) {
+            let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            let mut y = 0;
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) != 0 {
+                dpi = 0;
+            }
+        }
+        if dpi == 0 {
+            dpi = GetDpiForWindow(FindWindowW(
+                windows_sys::w!("Shell_TrayWnd"),
+                std::ptr::null(),
+            ));
+        }
+        if dpi == 0 {
+            dpi = GetDpiForSystem();
+        }
         GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96)).clamp(16, 128)
     }
 }
@@ -276,6 +366,7 @@ struct Icon {
 }
 pub struct Tray {
     hwnd: HWND,
+    canvas: Option<Canvas>,
     icons: BTreeMap<u8, Icon>,
     measure: bool,
     pub renders: u64,
@@ -297,6 +388,7 @@ impl Tray {
         Self {
             hwnd,
             measure,
+            canvas: None,
             icons: BTreeMap::new(),
             renders: 0,
             cycles: 0,
@@ -376,7 +468,7 @@ impl Tray {
                 }
                 continue;
             }
-            let handle = face.draw();
+            let handle = face.draw(&mut self.canvas);
             self.renders += 1;
             if handle.is_null() {
                 self.errors += 1;

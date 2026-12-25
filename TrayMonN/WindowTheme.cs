@@ -53,13 +53,15 @@ internal static class WindowTheme
 
 	private static void Apply(Control control, Palette palette)
 	{
-		control.BackColor = palette.Background;
-		control.ForeColor = palette.Text;
+		var native = palette.UseSystemColors && control is not (TextBoxBase or ListControl or ToolStrip);
+		control.BackColor = native ? SystemColors.Control : palette.Background;
+		control.ForeColor = native ? SystemColors.ControlText : palette.Text;
 		if (control is Button button)
 		{
-			button.FlatStyle = FlatStyle.Flat;
-			button.FlatAppearance.BorderColor = palette.Border;
-			button.FlatAppearance.MouseOverBackColor = palette.Selection;
+			button.FlatStyle = native ? FlatStyle.Standard : FlatStyle.Flat;
+			button.UseVisualStyleBackColor = native;
+			button.FlatAppearance.BorderColor = native ? Color.Empty : palette.Border;
+			button.FlatAppearance.MouseOverBackColor = native ? Color.Empty : palette.Selection;
 		}
 		if (control is ToolStrip strip)
 		{

@@ -248,15 +248,17 @@ public sealed class UpsSensor
 			Tlv(0x04, _community),
 			pdu));
 
-		using var udp = new UdpClient();
+		var address = System.Net.Dns.GetHostAddresses(_host).First();
+		using var udp = new UdpClient(address.AddressFamily);
 		udp.Client.SendTimeout = _timeoutMs;
-		udp.Connect(_host, _port);
+		udp.Connect(address, _port);
 		udp.Send(message, message.Length);
 
 		// Keep reading until the deadline: a datagram that is not an answer to this request —
 		// a stale reply, or a forgery from something squatting on the port — is dropped and the
 		// wait continues, instead of being taken for the reading.
-		var from = new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0);
+		var from = new System.Net.IPEndPoint(address.AddressFamily == AddressFamily.InterNetworkV6
+			? System.Net.IPAddress.IPv6Any : System.Net.IPAddress.Any, 0);
 		var deadline = Environment.TickCount64 + _timeoutMs;
 		while (true)
 		{

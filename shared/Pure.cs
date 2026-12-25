@@ -81,7 +81,7 @@ internal sealed class GuidPool
 		return null;
 	}
 
-	public Guid? For(string key)
+	public Guid? For(string key, bool allowDisplace = true)
 	{
 		if (Remember(key) is { } known) return known;
 		foreach (var candidate in _pool)
@@ -102,6 +102,7 @@ internal sealed class GuidPool
 		// owner's record out of it. Left in, the GUID had two owners in the file, and the section
 		// grew by one entry for every device that came and went between runs: Release() only ever
 		// forgets what this process itself handed out.
+		if (!allowDisplace) return null;
 		foreach (var candidate in _pool)
 		{
 			if (_taken.ContainsValue(candidate)) continue;
@@ -385,8 +386,8 @@ internal sealed class Redactor
 
 	public void Hide(string value, string with)
 	{
-		if (string.IsNullOrWhiteSpace(value) || value.Length < MinLength) return;
-		var trimmed = value.Trim();
+		var trimmed = value?.Trim();
+		if (trimmed is null || trimmed.Length < MinLength) return;
 		if (_rules.Any(r => string.Equals(r.Value, trimmed, StringComparison.OrdinalIgnoreCase))) return;
 		_rules.Add((trimmed, with));
 	}

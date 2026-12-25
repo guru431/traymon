@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\TrayMonN\TrayMonN.csproj" />
+    <None Include="..\parity\cases.json" Link="cases.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\docs\guide.md;..\..\docs\guide.ru.md" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\tools\Check-ReadmeOutput.ps1" Link="Check-ReadmeOutput.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

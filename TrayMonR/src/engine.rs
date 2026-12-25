@@ -24,9 +24,9 @@ use windows_sys::Win32::System::Threading::{
 
 struct Background {
     source: Source,
-    hardware: Arc<Mutex<Provider>>,
+    sensors: Value,
     driver: bool,
-    raid: Provider,
+    provider: Provider,
     tools: Value,
     ups: UpsReader,
     ups_cfg: Value,
@@ -60,15 +60,15 @@ pub fn cycles() -> u64 {
 }
 
 impl Background {
-    fn new(source: Source, hardware: Arc<Mutex<Provider>>, config: &Value) -> Self {
+    fn new(source: Source, config: &Value) -> Self {
         let driver = flag(&config["Sensors"]["UseSensorDriver"], true)
             && folder().join("TrayMonR.Provider.dll").is_file();
         Self {
             source,
-            hardware,
+            sensors: config["Sensors"].clone(),
             driver,
             tools: config["Tools"].clone(),
-            raid: Provider::default(),
+            provider: Provider::default(),
             ups: UpsReader::new(),
             ups_cfg: config["Ups"].clone(),
             top: None,
@@ -84,10 +84,9 @@ impl Background {
         let mut blocked = false;
         let rows = match self.source {
             Slow if self.driver => {
-                let mut provider = self.hardware.lock().unwrap();
-                let rows = provider.slow();
-                note.clone_from(&provider.note);
-                blocked = provider.driver_blocked;
+                let rows = self.provider.slow(&self.sensors);
+                note.clone_from(&self.provider.note);
+                blocked = self.provider.driver_blocked;
                 rows
             }
             Slow => {
@@ -105,11 +104,9 @@ impl Background {
                 let mut library = Value::Null;
                 if self.driver {
                     let models: Vec<_> = disks.iter().map(|d| &d.label).collect();
-                    library = self
-                        .hardware
-                        .lock()
-                        .unwrap()
-                        .ask(json!({"action":"wear","models":models}));
+                    library = crate::provider::request(
+                        json!({"action":"wear","models":models,"sensors":self.sensors}),
+                    );
                 }
                 hardware::merge(&mut disks, &library);
                 disks
@@ -117,8 +114,8 @@ impl Background {
             Raid => {
                 let path = folder().join(name(&self.tools["Smartctl"]).unwrap_or("smartctl.exe"));
                 if path.is_file() {
-                    let rows = self.raid.raid(refresh, &self.tools);
-                    note = format!("{} · {}", path.display(), self.raid.note);
+                    let rows = self.provider.raid(refresh, &self.tools);
+                    note = format!("{} · {}", path.display(), self.provider.note);
                     rows
                 } else {
                     note = format!("smartctl не найден · {}", path.display());
@@ -131,11 +128,14 @@ impl Background {
                 row.into_iter().collect()
             }
             Top => {
-                let procs = self.top.get_or_insert_with(Query::process).top();
-                if self.prior == 0
-                    || started.saturating_sub(self.prior) <= Top.period().max(period) * 2
-                {
-                    top = procs;
+                if let Some(q) = &mut self.top {
+                    if started.saturating_sub(self.prior) <= Top.period().max(period) * 2 {
+                        top = q.top();
+                    } else {
+                        q.collect();
+                    }
+                } else {
+                    self.top = Some(Query::process());
                 }
                 self.prior = started;
                 vec![]
@@ -143,7 +143,7 @@ impl Background {
             _ => vec![],
         };
         let answered = match self.source {
-            Raid => !rows.is_empty() || self.raid.asleep > 0,
+            Raid => !rows.is_empty() || self.provider.asleep > 0,
             Top => !top.is_empty(),
             Ups => !rows.is_empty(),
             _ => rows.iter().any(|r| r.value.is_some()),
@@ -180,15 +180,9 @@ struct Task {
     attempted: u64,
 }
 impl Task {
-    fn new(
-        source: Source,
-        dry: bool,
-        hardware: Arc<Mutex<Provider>>,
-        cfg: &Value,
-        send: mpsc::Sender<ResultSet>,
-    ) -> Self {
+    fn new(source: Source, dry: bool, cfg: &Value, send: mpsc::Sender<ResultSet>) -> Self {
         let reader = if dry {
-            Reader::Here(Box::new(Background::new(source, hardware, cfg)))
+            Reader::Here(Box::new(Background::new(source, cfg)))
         } else {
             let (tx, rx) = mpsc::sync_channel(1);
             let config = cfg.clone();
@@ -198,7 +192,7 @@ impl Task {
                         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
                     }
                 }
-                let mut b = Background::new(source, hardware, &config);
+                let mut b = Background::new(source, &config);
                 while let Ok((refresh, period)) = rx.recv() {
                     if send.send(b.read(refresh, period)).is_err() {
                         break;
@@ -265,6 +259,7 @@ pub struct Engine {
     pub monitor: Monitor,
     pub cfg: Config,
     pub tick: u64,
+    pub resume: bool,
     pub counter: &'static str,
     pub costs: HashMap<Source, Cost>,
     pub ticks: u64,
@@ -281,28 +276,26 @@ pub struct Engine {
     prior: u64,
     dry: bool,
     measure: bool,
-    net: Value,
+    net: crate::perf::Network,
     period: u64,
 }
 impl Engine {
     pub fn new(dry: bool, measure: bool) -> Self {
         let path = folder().join("TrayMon.json");
-        let mut cfg = if dry || measure {
+        let cfg = if dry || measure {
             Config::open(path)
         } else {
             Config::startup(path)
         };
         let tick = tick_ms(&cfg.doc);
         let (cpu, counter) = Query::cpu();
-        let provider = Arc::new(Mutex::new(Provider::default()));
         let (tx, results) = mpsc::channel();
         let tasks = [Slow, Disk, Space, Top, Ups, Raid]
             .into_iter()
-            .map(|s| Task::new(s, dry, provider.clone(), &cfg.doc, tx.clone()))
+            .map(|s| Task::new(s, dry, &cfg.doc, tx.clone()))
             .collect();
-        let mut monitor = Monitor::default();
-        monitor.required(&mut cfg, now());
-        let net = cfg.doc["Net"].clone();
+        let monitor = Monitor::default();
+        let net = crate::perf::Network::new(&cfg.doc["Net"]);
         Self {
             smartctl: folder()
                 .join(name(&cfg.doc["Tools"]["Smartctl"]).unwrap_or("smartctl.exe"))
@@ -320,6 +313,7 @@ impl Engine {
             gpu: GpuReader::default(),
             cfg,
             tick,
+            resume: false,
             tasks,
             results,
             dry,
@@ -337,17 +331,18 @@ impl Engine {
             period: tick,
         }
     }
-    pub fn reload(&mut self, force: bool) {
+    pub fn reload(&mut self, force: bool) -> bool {
         if self.dry || self.measure {
-            return;
+            return false;
         }
         match self.cfg.poll() {
             Ok(changed) => {
                 if changed || force {
                     self.monitor.reload(&mut self.cfg);
                     self.monitor.required(&mut self.cfg, now());
-                    self.note.clear();
                 }
+                self.note.clear();
+                changed
             }
             Err(_) => {
                 if force {
@@ -355,11 +350,13 @@ impl Engine {
                     self.monitor.required(&mut self.cfg, now());
                 }
                 self.note =
-                    "Не удалось перечитать TrayMon.json. Сохранены прежние настройки.".into()
+                    "Не удалось перечитать TrayMon.json. Сохранены прежние настройки.".into();
+                false
             }
         }
     }
     pub fn refresh(&mut self) {
+        crate::provider::refresh();
         for task in &mut self.tasks {
             task.refresh = true;
             task.retry = 0;
@@ -429,7 +426,9 @@ impl Engine {
         let start = Instant::now();
         let at = now();
         let gap = at.saturating_sub(self.prior);
-        let woke = self.prior != 0 && gap > self.tick.max(30000) * 2 + 30000;
+        let resumed = std::mem::take(&mut self.resume);
+        let woke = self.prior != 0
+            && (gap > self.tick.max(30000) * 2 + 30000 || resumed && gap > 2 * self.period);
         if woke {
             self.monitor.sleep(gap, at);
             self.resumed = at;
@@ -442,7 +441,6 @@ impl Engine {
         self.period = period;
         self.prior = at;
         self.ticks += 1;
-        self.reload(false);
         while let Ok(result) = self.results.try_recv() {
             self.accept(result);
         }
@@ -461,7 +459,7 @@ impl Engine {
             let rows = match source {
                 Core => hardware::core(&mut self.cpu, at),
                 Gpu => self.gpu.poll(at),
-                Io => self.io.traffic(&self.net),
+                Io => self.io.traffic(&mut self.net),
                 _ => unreachable!(),
             };
             if source == Io {
@@ -486,6 +484,9 @@ impl Engine {
             });
         }
         self.dispatch(at, force);
+        if self.ticks == 1 {
+            self.monitor.required(&mut self.cfg, at);
+        }
         if self
             .costs
             .get(&Top)
@@ -496,19 +497,19 @@ impl Engine {
         self.monitor
             .finish(now(), period, &stamp(), &mut self.cfg, carriers);
         if self.ticks.is_multiple_of(15) || self.monitor.ensured.is_some() {
-            self.flush();
+            let _ = self.flush();
         }
         self.duration = ms(start);
         self.total += self.duration;
     }
-    pub fn flush(&mut self) {
-        if self.dry || self.measure {
-            return;
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        if self.dry || self.measure || !self.cfg.dirty {
+            return Ok(());
         }
         self.reload(false);
-        if let Err(e) = self.cfg.save(false) {
+        self.cfg.save(false).inspect_err(|e| {
             self.note = format!("Не удалось сохранить TrayMon.json · {e}");
-        }
+        })
     }
     fn dispatch(&mut self, at: u64, force: bool) {
         let volumes = self.monitor.slots.iter().filter(|s| s.kind == Kind::Volume);
@@ -789,7 +790,7 @@ impl Redactor {
                     "{visibility}{} · {v} {} · {}",
                     Self::public_name(s),
                     s.unit(),
-                    s.level.label()
+                    s.status()
                 ));
                 if s.waiting {
                     text.push_str(" · ожидание после сна");

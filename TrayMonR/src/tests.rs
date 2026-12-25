@@ -33,6 +33,197 @@ fn update(m: &mut Monitor, c: &mut Config, at: u64, row: Reading) {
 }
 
 #[test]
+fn edits_keep_the_other_gigabyte_threshold_after_an_external_change() {
+    let path = Settings::new("edited_space");
+    let id = "free.C:";
+    path.write(r#"{"Icons":{"free.C:":{"CritGb":10}}}"#);
+    let mut c = path.open();
+    path.write(r#"{"Icons":{"free.C:":{"CritGb":20}}}"#);
+    assert!(c.change(id, &[("WarnGb", json!(15))]).is_err());
+    assert_eq!(c.doc["Icons"][id], json!({"CritGb":20}));
+    assert_eq!(path.open().doc, c.doc);
+}
+
+#[test]
+fn unknown_bandwidth_is_a_live_answer_across_sleep_and_loss() {
+    let example = &parity()["outage"];
+    let gap = example["gap"].as_u64().unwrap();
+    let path = Settings::new("unknown-link");
+    path.write(r#"{"Icons":{"net.a":{"Required":true}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    let link = || {
+        let mut row = Reading::new(Net, "a", Some(1.));
+        row.severity = None;
+        row
+    };
+    update(&mut m, &mut c, 0, link());
+    let initial = m.slot("net.a").unwrap().level;
+    m.apply(Source::Io, vec![], 6000, "t", &mut c);
+    m.finish(6000, 2000, "t", &mut c, &[]);
+    m.sleep(gap, 6000 + gap);
+    assert!(!m.slot("net.a").unwrap().waiting);
+    let absent = m.slot("net.a").unwrap().level;
+    update(&mut m, &mut c, 8000 + gap, link());
+    let restored = m.slot("net.a").unwrap().level;
+    assert_eq!(
+        example["levels"],
+        json!([initial as i8, absent as i8, restored as i8])
+    );
+    assert_eq!(example["events"], m.events.len());
+    assert_eq!(
+        m.events.iter().map(|e| e.tag).collect::<Vec<_>>(),
+        ["source-lost", "source-returned"]
+    );
+}
+
+#[test]
+fn missing_required_disk_never_evicts_a_saved_owner() {
+    let path = Settings::new("full-required");
+    path.write(r#"{"Icons":{"disk.missing@0":{"Required":true}}}"#);
+    let mut c = path.open();
+    let mut pool = GuidPool::default();
+    for key in ["a@1", "b@2", "c@3", "d@4"] {
+        pool.assign(&mut c, Disk, key);
+    }
+    let saved = c.doc["Slots"].clone();
+    let mut m = Monitor::default();
+    m.required(&mut c, 0);
+    assert!(m.slot("disk.missing@0").unwrap().suffix.is_none());
+    m.apply(Source::Disk, vec![], 0, "t", &mut c);
+    assert_eq!(c.doc["Slots"], saved);
+    update(&mut m, &mut c, 1, Reading::new(Disk, "a@1", Some(50.)));
+    assert_eq!(m.slot("disk.a@1").unwrap().suffix, Some(0x11));
+    assert_eq!(c.doc["Slots"], saved);
+}
+
+fn parity() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../tests/parity/cases.json")).unwrap()
+}
+
+#[test]
+fn shared_guid_pools_thresholds_and_format() {
+    let f = parity();
+    assert_eq!(f["prefix"], config::GUID_PREFIX);
+    assert_eq!(f["icons"].as_object().unwrap().len(), model::KINDS.len());
+    for kind in model::KINDS {
+        let suffixes = kind
+            .pool()
+            .iter()
+            .map(|n| format!("{n:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(f["icons"][kind.id()][1], suffixes);
+    }
+    let mut level = Unknown;
+    for row in f["alarm"].as_array().unwrap() {
+        level = level.level_of(row[0].as_f64(), Cpu.defaults(), true);
+        assert_eq!(row[1], level as i8);
+    }
+    for row in f["scale"].as_array().unwrap() {
+        assert_eq!(
+            row[1].as_f64().unwrap(),
+            model::Alarm::score(row[0].as_f64().unwrap(), Cpu.defaults())
+        );
+    }
+    for row in f["format"].as_array().unwrap() {
+        let kind = model::KINDS.into_iter().find(|k| row[0] == k.id()).unwrap();
+        assert_eq!(row[2], kind.icon_text(row[1].as_f64(), false));
+    }
+    let path = Settings::new("shared-free");
+    path.write(r#"{"Icons":{"free.C:":{"WarnGb":20,"CritGb":10}}}"#);
+    let mut c = path.open();
+    let mut m = Monitor::default();
+    for (i, row) in f["free"].as_array().unwrap().iter().enumerate() {
+        let mut reading = Reading::new(Free, "C:", row[0].as_f64());
+        reading.severity = reading.value.map(|gb| 100. - gb * 2.5);
+        update(&mut m, &mut c, i as u64 * 2000, reading);
+        assert_eq!(row[1], m.slot("free.C:").unwrap().level as i8);
+    }
+}
+
+#[test]
+fn shared_disks_and_network() {
+    let f = parity();
+    for row in f["temperatures"].as_array().unwrap() {
+        let mut bytes = [0; 40];
+        bytes[4] = 40;
+        bytes[12] = 1;
+        bytes[26..28].copy_from_slice(&(row[0].as_i64().unwrap() as i16).to_le_bytes());
+        bytes[10] = row[1].as_u64().unwrap() as u8;
+        bytes[8] = row[2].as_u64().unwrap() as u8;
+        assert_eq!(
+            hardware::temperature(&bytes),
+            row[3].as_f64().map(|t| (
+                t,
+                Some((row[1].as_f64().unwrap(), row[2].as_f64().unwrap()))
+            ))
+        );
+    }
+    let rows = f["disks"].as_array().unwrap();
+    let mut disks = rows
+        .iter()
+        .map(|r| {
+            let mut d = Reading::new(Disk, r[1].as_str().unwrap(), Some(40.));
+            d.label = r[0].as_str().unwrap().into();
+            d
+        })
+        .collect();
+    hardware::merge(&mut disks, &f["library"]);
+    assert_eq!(disks[0].health[0], Some(true));
+    assert_eq!(disks.len(), rows.len());
+    for (d, row) in disks.iter().zip(rows) {
+        assert_eq!(row[2], d.key);
+    }
+    let mut net = perf::Network::new(&f["network"]);
+    for row in f["adapters"].as_array().unwrap() {
+        let id = row[0].as_str().unwrap();
+        assert_eq!(row[1], net.physical(id));
+        let link = perf::network(&f["network"], id, 1., 0., 0.).unwrap();
+        assert_eq!(link.severity, row[2].as_f64().map(|v| 100. / v));
+    }
+}
+
+#[test]
+fn shared_powernet_states_and_settings() {
+    let f = parity();
+    for code in 1..=20 {
+        let power = ups::reading([Some(98), None, Some(code), None, None])
+            .unwrap()
+            .power
+            .unwrap();
+        let listed = |name: &str| f[name].as_array().unwrap().contains(&json!(code));
+        assert_eq!(power.battery, f["battery"][code as usize - 1].as_bool());
+        assert_eq!(
+            power.bypass,
+            (2..=17).contains(&code).then(|| listed("bypass"))
+        );
+        assert_eq!(power.degraded, listed("degraded"));
+    }
+    let path = Settings::new("shared-settings");
+    for sample in f["reject"].as_array().unwrap() {
+        path.write(&sample.to_string());
+        assert!(path.open().error, "{sample}");
+    }
+    path.write(&f["legacy"].to_string());
+    let c = path.open();
+    assert_eq!(config::tick_ms(&c.doc), 4000);
+    assert_eq!(c.doc["Icons"]["cpu"]["Alerts"], false);
+    path.write(&f["typos"].to_string());
+    let mut c = path.open();
+    assert!(!c.error && c.doc["Theme"].is_null());
+    for field in ["Color", "Ink", "Stall"] {
+        assert!(c.doc["Icons"]["cpu"][field].is_null());
+    }
+    assert_eq!(c.notes.len(), 4);
+    c.save(false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path.0).unwrap(),
+        f["typos"].to_string()
+    );
+}
+
+#[test]
 fn application_paths_require_an_absolute_executable_with_a_parent() {
     assert!(executable_folder(Err(std::io::ErrorKind::NotFound.into())).is_none());
     assert!(executable_folder(Ok("TrayMonR.exe".into())).is_none());
@@ -505,9 +696,44 @@ fn last_menu_carrier_keeps_its_guid_on_expiry() {
     m.apply(Source::Io, vec![], 6000, "t", &mut c);
     m.finish(86400001, 2000, "t", &mut c, &[0x31]);
     assert!(m.slot("vol.D:").is_some());
+    c.doc["Icons"]["vol.D:"]["Enabled"] = true.into();
+    c.doc["Icons"]["worst"]["Enabled"] = false.into();
+    m.idle = true;
+    m.finish(86400002, 30000, "t", &mut c, &[]);
+    assert_eq!(m.slot("vol.D:").unwrap().suffix, Some(0x31));
+    m.idle = false;
+    c.doc["Icons"]["worst"]["Enabled"] = true.into();
     m.finish(86400002, 2000, "t", &mut c, &[0x31, 0x0a]);
     assert!(m.slot("vol.D:").is_none());
     assert!(c.doc["Slots"]["vol"]["D:"].is_null());
+}
+#[test]
+fn inactive_fan_header_yields_its_saved_position_to_a_real_fan() {
+    let path = Settings::new("headers");
+    let mut c = path.open();
+    let mut pool = GuidPool::default();
+    let mut rows = vec![Reading::new(Fan, "chip/unused", Some(0.))];
+    pool.assign(&mut c, Fan, "chip/unused");
+    for i in 1..Fan.pool().len() {
+        let key = format!("chip/{i}");
+        pool.assign(&mut c, Fan, &key);
+        rows.push(Reading::new(Fan, &key, Some(500.)));
+    }
+    rows.push(Reading::new(Fan, "chip/new", Some(500.)));
+    let mut m = Monitor::default();
+    m.apply(Source::Slow, rows, 1000, "t", &mut c);
+    assert_eq!(m.slot("fan.chip/new").unwrap().suffix, Some(0x21));
+    assert!(m.slot("fan.chip/unused").is_none());
+    c.doc["Icons"]["fan.chip/new"]["Stall"] = "off".into();
+    update(
+        &mut m,
+        &mut c,
+        7000,
+        Reading::new(Fan, "chip/new", Some(0.)),
+    );
+    let fan = m.slot("fan.chip/new").unwrap();
+    assert_eq!(fan.severity, Some(0.));
+    assert_eq!(fan.score(&c), None);
 }
 #[test]
 fn charge_unknown_power_and_independent_ups_conditions() {
@@ -616,8 +842,9 @@ fn disk_layout_keys_and_missing_wear() {
 #[test]
 fn network_link_filter_speed_and_fullduplex() {
     let cfg = json!({"Include":["virtual one"],"Bandwidth":{"ethernet":900.,"ethernet 3":1000.}});
-    assert!(perf::physical(&cfg, "Virtual One"));
-    assert!(!perf::physical(&cfg, "Virtual Two"));
+    let mut net = perf::Network::new(&cfg);
+    assert!(net.physical("Virtual One"));
+    assert!(!net.physical("Virtual Two"));
     assert!(perf::network(&cfg, "Ethernet 3", 0., 0., 0.).is_none());
     let row = perf::network(&cfg, "Ethernet 3", 450., 450., 800.).unwrap();
     assert_eq!(row.value, Some(900.));
@@ -752,7 +979,7 @@ fn native_panels_share_values_and_public_output_excludes_private_data() {
     let mut engine = engine::Engine::new(true, false);
     engine.cfg = path.open();
     let tray = tray::Tray::new(null_mut(), true);
-    let blank = tray::sample("", Normal, 0, None, 16);
+    let blank = tray::sample(&mut None, "", Normal, 0, None, 16);
     assert!(!blank.is_null());
     unsafe { DestroyIcon(blank) };
     let mut d = Reading::new(Disk, "Hidden@DeviceKey", Some(46.));

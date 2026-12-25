@@ -240,22 +240,17 @@ impl Menu {
     }
 }
 
-pub fn popup(
-    hwnd: HWND,
-    pt: POINT,
-    id: u8,
-    e: &Engine,
-    provider: bool,
-    task: &serde_json::Value,
-) -> Option<Action> {
-    let s = e.monitor.slots.iter().find(|s| s.suffix == Some(id))?;
+pub fn popup(hwnd: HWND, pt: POINT, id: u8, e: &Engine, provider: bool, task: &serde_json::Value) {
+    let Some(s) = e.monitor.slots.iter().find(|s| s.suffix == Some(id)) else {
+        return;
+    };
     let mut m = Menu {
         items: vec![],
         themed: crate::theme::begin_menu(hwnd, name(&e.cfg.doc["Theme"])),
     };
     let root = unsafe { CreatePopupMenu() };
     if root.is_null() {
-        return None;
+        return;
     }
     let current = m.sub(root, &format!("Настроить · {}", s.label(&e.cfg)));
     m.options(current, e, s);
@@ -297,20 +292,28 @@ pub fn popup(
     }
     m.sep(root);
     m.item(root, "Выход", false, Exit);
-    select(hwnd, pt, root, m)
+    crate::app::modal(
+        move || select(hwnd, pt, root, m),
+        move |app, action| app.selected(Some(id), action),
+    );
 }
-pub fn options(hwnd: HWND, pt: POINT, id: &str, e: &Engine) -> Option<Action> {
-    let slot = e.monitor.slot(id)?;
+pub fn options(hwnd: HWND, pt: POINT, id: &str, e: &Engine) {
+    let Some(slot) = e.monitor.slot(id) else {
+        return;
+    };
     let root = unsafe { CreatePopupMenu() };
     if root.is_null() {
-        return None;
+        return;
     }
     let mut menu = Menu {
         items: vec![],
         themed: crate::theme::begin_menu(hwnd, name(&e.cfg.doc["Theme"])),
     };
     menu.options(root, e, slot);
-    select(hwnd, pt, root, menu)
+    crate::app::modal(
+        move || select(hwnd, pt, root, menu),
+        |app, action| app.selected(None, action),
+    );
 }
 fn select(hwnd: HWND, pt: POINT, root: HMENU, m: Menu) -> Option<Action> {
     let choice = unsafe {
@@ -351,7 +354,12 @@ pub fn choose(hwnd: HWND, color: u32) -> Option<u32> {
     (unsafe { ChooseColorW(&mut dlg) } != 0).then(|| tray::rgb(dlg.rgbResult))
 }
 
-pub fn info(hwnd: HWND, body: &str) {
+pub fn info(_hwnd: HWND, body: &str) {
+    let text = body.to_owned();
+    std::thread::spawn(move || notice(null_mut(), &text));
+}
+
+pub fn notice(hwnd: HWND, body: &str) {
     unsafe {
         MessageBoxW(
             hwnd,

@@ -262,7 +262,7 @@ begin
   if CurStep <> ssPostInstall then Exit;
   if WantsAutostart then
     Error := RunHelper(ExpandConstant('{app}'), LegacyAction('enable', LegacyUpgrade), Ignored)
-  else if AutostartKnown then
+  else if ExistingAutostart or ExplicitTasks then
     Error := RunHelper(ExpandConstant('{app}'), LegacyAction('disable', LegacyUpgrade), Ignored);
   if Error = '' then begin
     if LegacyUpgrade and (AutostartKnown or WantsAutostart) then RemoveLegacyFiles;
@@ -289,4 +289,8 @@ begin
   Error := RunHelper(Dir, LegacyAction('disable', HasLegacyFiles(Dir)), Ignored);
   if Error <> '' then
     RaiseException('Не удалось проверить или удалить задачу автозапуска.' + #13#10 + Error);
+  if Ignored <> '' then begin
+    Log(Ignored);
+    SuppressibleMsgBox(Ignored, mbInformation, MB_OK, IDOK);
+  end;
 end;

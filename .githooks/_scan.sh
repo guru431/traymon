@@ -70,8 +70,12 @@ scan_text() {
   scan_body=$2
   scan_fail=0
 
-  scan_hits=$(printf '%s\n' "$scan_body" | grep -nE -e "$(scan_generic_pattern)" || true)
-  if [ -n "$scan_hits" ]; then
+  scan_rc=0
+  scan_hits=$(printf '%s\n' "$scan_body" | grep -anE -e "$(scan_generic_pattern)") || scan_rc=$?
+  if [ "$scan_rc" -gt 1 ]; then
+    echo "BLOCKED: token scan of $scan_label failed (grep rc=$scan_rc)."
+    scan_fail=1
+  elif [ "$scan_rc" -eq 0 ]; then
     echo "BLOCKED: possible secret/token format in $scan_label:"
     printf '%s\n' "$scan_hits" | sed 's/^/  /'
     scan_fail=1
@@ -104,11 +108,11 @@ scan_text() {
       echo "WARN: $scan_sp holds no patterns — the personal-data check is SKIPPED."
     else
       scan_rc=0
-      scan_hits=$(printf '%s\n' "$scan_body" | grep -inEf "$scan_pat") || scan_rc=$?
+      scan_hits=$(printf '%s\n' "$scan_body" | grep -ainEf "$scan_pat") || scan_rc=$?
       if [ "$scan_rc" -gt 1 ]; then
         echo "BLOCKED: .sanitize-patterns scan of $scan_label failed (grep rc=$scan_rc) — refusing."
         scan_fail=1
-      elif [ -n "$scan_hits" ]; then
+      elif [ "$scan_rc" -eq 0 ]; then
         echo "BLOCKED: personal data (matched .sanitize-patterns) in $scan_label:"
         printf '%s\n' "$scan_hits" | sed 's/^/  /'
         scan_fail=1

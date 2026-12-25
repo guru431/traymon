@@ -552,8 +552,24 @@ public sealed class Config : IGuidStore
 		 id.StartsWith("vram.", StringComparison.Ordinal) ||
 		 (id.StartsWith("gpu.", StringComparison.Ordinal) && !id.StartsWith("gpu.temp.", StringComparison.Ordinal)));
 
+	internal static bool ValidColor(string hex) =>
+		hex is { Length: 7 } && hex[0] == '#' && hex.Skip(1).All(char.IsAsciiHexDigit);
+
+	internal static string ResolvePath(string value, string fallback)
+	{
+		var path = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim();
+		if (System.IO.Path.IsPathRooted(path) && !System.IO.Path.IsPathFullyQualified(path))
+			throw new JsonException("Укажите полный путь или путь относительно папки программы.");
+		return System.IO.Path.GetFullPath(path, AppContext.BaseDirectory);
+	}
+
 	private void Validate()
 	{
+		ResolvePath(Tools.Smartctl, "smartctl.exe");
+		ResolvePath(Log.Path, "TrayMon.csv");
+		if (Slots.Values.Any(pool => pool.Values.Any(value => value is null)))
+			throw new JsonException("Slots: ожидался строковый GUID.");
+		if (Theme is not (null or "light" or "dark")) { _skipped.Add("Theme"); Theme = null; }
 		if (_invalidTick) _skipped.Add($"TickMs → {TickMs}");
 		if (Ups.InvalidPort) _skipped.Add($"Ups.Port → {Ups.Port}");
 		if (Ups.InvalidTimeout) _skipped.Add($"Ups.TimeoutMs → {Ups.TimeoutMs}");
@@ -562,6 +578,9 @@ public sealed class Config : IGuidStore
 		foreach (var (id, s) in Icons)
 		{
 			if (s is null) continue;
+			if (s.Ink is not (null or "light" or "dark")) { _skipped.Add(id + ".Ink"); s.Ink = null; }
+			if (s.Stall is not (null or "alarm" or "zero-ok" or "off")) { _skipped.Add(id + ".Stall"); s.Stall = null; }
+			if (s.Color is not null && !ValidColor(s.Color)) { _skipped.Add(id + ".Color"); s.Color = null; }
 
 			// The old spelling of "highlight off": before Alerts existed, the menu wrote the
 			// unreachable constant into both thresholds, and files written by those versions still
@@ -793,7 +812,7 @@ public bool Save(out string error) => Save(out error, out _);
 							File.Replace(displaced, Path, rollback);
 							if (SameVersion(written, FileVersion(rollback)))
 							{
-								File.Delete(rollback);
+								RemoveBackup(rollback);
 								changed = true;
 								error = "TrayMon.json изменился во время сохранения";
 							}
@@ -801,7 +820,7 @@ public bool Save(out string error) => Save(out error, out _);
 						}
 						return false;
 					}
-					File.Delete(displaced);
+					RemoveBackup(displaced);
 				}
 				_fileVersion = written;
 				SnapshotSlots();
@@ -820,6 +839,14 @@ public bool Save(out string error) => Save(out error, out _);
 		{
 			try { File.Delete(temp); } catch (Exception) { /* The original is still at its own path or in the backup. */ }
 		}
+	}
+
+	// Replacement already committed. A locked backup cannot undo it.
+	private static void RemoveBackup(string path)
+	{
+		try { File.Delete(path); }
+		catch (IOException) { }
+		catch (UnauthorizedAccessException) { }
 	}
 
 	/// <summary>Settings of an icon, without creating an entry for it. For reading only.</summary>

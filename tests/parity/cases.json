@@ -1,0 +1,38 @@
+{
+  "prefix": "6f2a1c40-9d3b-4f7e-a1c2-7c9e5b0000",
+  "icons": {
+    "cpu": ["CpuGuid", "01"], "cpu.temp": ["CpuTempGuid", "05"],
+    "ram": ["RamGuid", "02"], "ups": ["UpsGuid", "09"],
+    "worst": ["WorstGuid", "0a"], "uptime": ["UptimeGuid", "0b"],
+    "battery": ["BatteryGuid", "0c"],
+    "gpu": ["GpuGuids", "03 71 72 73"], "vram": ["VramGuids", "04 74 75 76"],
+    "gpu.temp": ["GpuTempGuids", "06 77 78 79"], "fan.gpu": ["GpuFanGuids", "07 7a 7b 7c"],
+    "disk": ["DiskGuids", "11 12 13 14"], "disk.raid": ["RaidTempGuids", "41 42 43 44"],
+    "fan": ["FanGuids", "21 22 23 24 25 26 27 28"],
+    "net": ["NetGuids", "08 51 52 53 54 55 56 57"],
+    "vol": ["VolumeGuids", "31 32 33 34 35 36 37 38"],
+    "free": ["FreeGuids", "61 62 63 64 65 66 67 68"]
+  },
+  "alarm": [[70,1],[85,2],[83,2],[null,-1],[83,1],[68,1],[67,0]],
+  "scale": [[-1,0],[35,39],[70,78],[85,100],[100,122],[1000,999]],
+  "free": [[9,2],[10.5,2],[null,-1],[10.5,1],[22,0]],
+  "format": [["cpu",50.5,"51"],["fan",1240,"1.2"],["net",10000,"10.0"]],
+  "temperatures": [[39,69,75,39],[199,40,125,199],[-40,65,75,null],[200,65,75,null]],
+  "disks": [["A"," xy ","A@XY"],["B","dup","B@unknown#1"],["B","DUP","B@unknown#2"],["B","","B@unknown#3"]],
+  "library": [{"Name":"NVMe A","Temp":42,"WearPercent":97}],
+  "network": {"Include":["virtual one"],"Bandwidth":{"LAN":100,"Fast LAN":1000}},
+  "adapters": [["Virtual One",true,null],["Virtual Two",false,null],["Fast LAN",true,1000],["LAN",true,100]],
+  "battery": [null,false,true,false,null,false,null,null,false,false,null,false,false,false,false,false,false,null,null,null],
+  "bypass": [6,9,10,16,17],
+  "degraded": [4,6,7,8,9,10,12,13,16,17],
+  "reject": [
+    {"Icons":{"cpu":{"Enabled":null}}},{"Log":{"Enabled":null}},{"Sensors":{"UseSensorDriver":null}},
+    {"TickMs":2147483648},{"Ups":{"Port":-2147483649}},{"Log":{"MaxMb":2147483648}},
+    {"Slots":{"net":{"LAN":7}}},{"Slots":{"net":{"LAN":null}}},{"$schema":false},
+    {"Log":{"Path":"C:local"}},{"Log":{"Path":"\\local"}},{"Tools":{"Smartctl":"/local"}},
+    {"Tools":{"Smartctl":"C:local"}}
+  ],
+  "legacy": {"tickms":4000,"icons":{"cpu":{"Warn":1000000000,"Crit":1000000000}}},
+  "typos": {"Theme":"black","Icons":{"cpu":{"Color":"123456","Ink":"blue","Stall":"zero_ok"}}},
+  "outage": {"gap":50000,"levels":[-2,-1,-2],"events":2}
+}

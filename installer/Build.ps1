@@ -45,6 +45,8 @@ try {
     if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Unexpected version for $Edition" }
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $payload -Force
     New-Item -Path (Join-Path $payload 'ChooseSensorsOnFirstRun') -ItemType File | Out-Null
+    $names = Get-ChildItem -LiteralPath $payload -Recurse -File | ForEach-Object { $_.FullName.Substring($payload.Length+1) }
+    & (Join-Path $root 'tools\Check-Package.ps1') -Edition $Edition -Paths $names -Installer
     New-SetupArtwork $stage $Edition
     $setupName = "$Edition-$version-Setup-x64.exe"
     & $InnoCompiler /Q "/O$stage" "/DProductName=$Edition" "/DProductId=$appId" "/DAppVersion=$version" `

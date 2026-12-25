@@ -10,7 +10,8 @@
 - Для TrayMonR версия берётся из [Cargo.toml](../TrayMonR/Cargo.toml) через `cargo metadata --locked`.
   Согласуй [Cargo.lock](../TrayMonR/Cargo.lock) с манифестом. [build.rs](../TrayMonR/build.rs) встраивает
   [манифест](../shared/app.manifest) в Release. [Build.ps1](../TrayMonR/Build.ps1) добавляет [значок](../shared/TrayMon.ico)
-  и упаковывает `native.zip` или `portable.zip` по списку файлов. Не архивируй каталог запущенной копии целиком.
+  и ресурс версии EXE, затем упаковывает `native.zip` или `portable.zip` по списку файлов.
+  [Check-Package.ps1](../tools/Check-Package.ps1) проверяет содержимое ZIP и папки файлов установщика.
 - Схему правь в [shared/TrayMon.schema.json](../shared/TrayMon.schema.json). В выходные папки её копируют
   проект TrayMonN и скрипт TrayMonR. Переносимый [Provider](../TrayMonR/provider/TrayMonR.Provider.csproj)
   и TrayMonN используют .NET 8 с `RollForward=LatestMajor`. Для TrayMonN нужен Desktop Runtime.

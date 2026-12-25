@@ -25,6 +25,7 @@ TrayMon.csv.old
 TrayMon.csv.old.*
 smartctl.exe
 drivedb.h
+ChooseSensorsOnFirstRun
 
 # Private project journals and archives stay local.
 [Ff][Ii][Nn][Dd][Ii][Nn][Gg][Ss]*.[mM][dD]

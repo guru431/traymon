@@ -88,11 +88,7 @@ public sealed class HddSensor
 	/// working directory — another file, or none, than the one that gets started.
 	/// </remarks>
 	internal static string PathOf(string configured) =>
-		string.IsNullOrWhiteSpace(configured)
-			? Path.Combine(AppContext.BaseDirectory, "smartctl.exe")
-			: Path.IsPathFullyQualified(configured)
-				? configured
-				: Path.Combine(AppContext.BaseDirectory, configured);
+		Config.ResolvePath(configured, "smartctl.exe");
 
 	/// <summary>
 	/// Every distinct disk behind the controller. Blocking, roughly 100 ms per device —
@@ -377,6 +373,7 @@ var disks = new List<RaidDisk>();
 				CreateNoWindow = true,
 				UseShellExecute = false,
 				RedirectStandardOutput = true,
+				StandardOutputEncoding = System.Text.Encoding.UTF8,
 				// stderr is deliberately left alone. Redirecting a pipe nobody reads is a
 				// deadlock waiting for an unusual CSMI answer: the pipe fills at about 4 KB,
 				// smartctl blocks writing to it, stops writing stdout and never closes it, and

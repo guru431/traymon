@@ -229,7 +229,7 @@ internal static class Program
 		// The whole load path, not just the folder: a file inside a well-protected folder can carry
 		// its own permissive ACL, and the configured smartctl.exe is started with our token.
 		var loose = Autostart.InstallUnsafe(config.Tools?.Smartctl, out _);
-		Say($"install folder: {(loose ? "WRITABLE by a non-administrator — do not enable autostart from here" : Autostart.LastCheckError is not null ? "permissions not readable — " + Autostart.LastCheckError : "writable by administrators only")}");
+		Say($"install folder: {(loose ? "WRITABLE by a non-administrator — do not enable autostart from here" : Autostart.LastCheckError is not null ? "permissions not readable — details in «Диагностика…»" : "writable by administrators only")}");
 		TrayApp.ValidateKnownLimits(config, r.Disks);
 		Say($"settings file:  TrayMon.json {(File.Exists(Config.Path) ? "found" : "absent, defaults in use")}" +
 			$"{(config.LoadError is null ? "" : " — could not be read")}" +
@@ -275,6 +275,9 @@ internal static class Program
 		hide.Hide(AppContext.BaseDirectory.TrimEnd('\\'), "<app>");
 		hide.Hide(Environment.ProcessPath, "<app>\\TrayMonN.exe");
 		hide.Hide(config?.Tools?.Smartctl, "<smartctl>");
+		var tool = HddSensor.PathOf(config?.Tools?.Smartctl);
+		hide.Hide(tool, "<smartctl>");
+		hide.Hide(Path.GetDirectoryName(tool), "<folder>");
 		hide.Hide(config?.Log?.Path, "<log>");
 		// The public rows use built-in captions; user captions never enter their text.
 		return hide;
@@ -377,13 +380,7 @@ internal static class Program
 
 	private static bool Similar(string a, string b) =>
 		!string.IsNullOrEmpty(a) && !string.IsNullOrEmpty(b) &&
-		string.Equals(ModelName(a), ModelName(b), StringComparison.OrdinalIgnoreCase);
-
-	private static string ModelName(string name)
-	{
-		name = name.Trim();
-		return name.StartsWith("NVMe ", StringComparison.OrdinalIgnoreCase) ? name[5..].Trim() : name;
-	}
+		string.Equals(DiskReading.ModelName(a), DiskReading.ModelName(b), StringComparison.OrdinalIgnoreCase);
 
 	private static string Fmt(double? v) => v.HasValue ? Format.Whole(v).PadLeft(3) : "  —";
 }
@@ -914,7 +911,8 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	private readonly System.Diagnostics.Process _self = System.Diagnostics.Process.GetCurrentProcess();
 
 	private int _intervalMs = TickMs;
-	private bool _sessionIdle;
+	private bool _sessionLocked, _sessionDisconnected;
+	private bool _sessionIdle => _sessionLocked || _sessionDisconnected;
 	private long _configTouchedAt;
 	private FileSystemWatcher _configWatcher;
 
@@ -923,7 +921,39 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	/// raises its notifications on a thread of its own, and everything they touch here — the
 	/// timer, the icons, the settings — belongs to the thread that owns the message loop.
 	/// </summary>
-	private readonly Control _sync = new();
+	private sealed class SessionWindow : Control
+	{
+		[DllImport("user32.dll")]
+		private static extern IntPtr RegisterSuspendResumeNotification(IntPtr recipient, uint flags);
+		[DllImport("user32.dll")]
+		private static extern bool UnregisterSuspendResumeNotification(IntPtr registration);
+
+		private IntPtr _registration;
+		public Action Resume;
+
+		protected override void OnHandleCreated(EventArgs e)
+		{
+			base.OnHandleCreated(e);
+			_registration = RegisterSuspendResumeNotification(Handle, 0);
+		}
+
+		protected override void OnHandleDestroyed(EventArgs e)
+		{
+			if (_registration != IntPtr.Zero) UnregisterSuspendResumeNotification(_registration);
+			_registration = IntPtr.Zero;
+			base.OnHandleDestroyed(e);
+		}
+
+		protected override void WndProc(ref Message m)
+		{
+			const int WM_POWERBROADCAST = 0x218, PBT_APMRESUMEAUTOMATIC = 18;
+			if (m.Msg == WM_POWERBROADCAST && m.WParam == PBT_APMRESUMEAUTOMATIC) Resume?.Invoke();
+			base.WndProc(ref m);
+		}
+	}
+
+	private readonly SessionWindow _sync = new();
+	private bool _resume;
 
 	// Interlocked, not plain bools: a check followed by a set is not atomic, and the case the
 	// flag exists for — a refresh that outlives its own period — is exactly the case where two
@@ -1054,6 +1084,7 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 		// No explicit first round of the slow sources here: every deadline starts at zero, so the
 		// first tick — which runs at the end of this constructor — spawns all of them anyway, and
 		// doing it twice only meant the running flags refused the second attempt.
+		_sync.Resume = () => _resume = true;
 		_ = _sync.Handle;   // created here, on the UI thread, so BeginInvoke has somewhere to land
 
 		// Nobody is looking at a locked or disconnected session, so nothing there is worth two
@@ -1119,16 +1150,20 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 			return;
 		}
 
-		var idle = e.Reason is Microsoft.Win32.SessionSwitchReason.SessionLock
-							or Microsoft.Win32.SessionSwitchReason.SessionLogoff
-							or Microsoft.Win32.SessionSwitchReason.RemoteDisconnect
-							or Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect;
-		var busy = e.Reason is Microsoft.Win32.SessionSwitchReason.SessionUnlock
-							or Microsoft.Win32.SessionSwitchReason.SessionLogon
-							or Microsoft.Win32.SessionSwitchReason.RemoteConnect
-							or Microsoft.Win32.SessionSwitchReason.ConsoleConnect;
-		if (!idle && !busy) return;
-		_sessionIdle = idle;
+		var previous = _sessionIdle;
+		switch (e.Reason)
+		{
+			case Microsoft.Win32.SessionSwitchReason.SessionLock:
+			case Microsoft.Win32.SessionSwitchReason.SessionLogoff: _sessionLocked = true; break;
+			case Microsoft.Win32.SessionSwitchReason.SessionUnlock:
+			case Microsoft.Win32.SessionSwitchReason.SessionLogon: _sessionLocked = false; break;
+			case Microsoft.Win32.SessionSwitchReason.RemoteDisconnect:
+			case Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect: _sessionDisconnected = true; break;
+			case Microsoft.Win32.SessionSwitchReason.RemoteConnect:
+			case Microsoft.Win32.SessionSwitchReason.ConsoleConnect: _sessionDisconnected = false; break;
+		}
+		var idle = _sessionIdle;
+		if (idle == previous) return;
 		// A stopped timer is the program on its way out: Uninstall stops it so that nothing writes
 		// the program back while its report is on the screen, and a lock or an RDP reconnect under
 		// that report used to tick anyway — every icon came back with NIM_ADD, and the shell wrote
@@ -1140,7 +1175,6 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 			if (_idleSince == 0) _idleSince = Environment.TickCount64;
 			return;
 		}
-		if (!busy) return;
 		// Coming back: refresh everything at once rather than up to thirty seconds later for the
 		// cheap sources and up to ten minutes later for the rest. The first thing somebody does
 		// after unlocking is look at the icons.
@@ -1428,11 +1462,14 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	{
 		var now = NowMs;
 		var gap = now - _lastTickAt;
-		var asleep = _lastTickAt != 0 && gap > 2L * Math.Max(IdleTickMs, _intervalMs) + 30000;
+		var asleep = _lastTickAt != 0 && (gap > 2L * Math.Max(IdleTickMs, _intervalMs) + 30000 ||
+			_resume && gap > 2L * Interval);
+		_resume = false;
 		_lastTickAt = now;
 		if (_resumedAt != 0 && now - _resumedAt > MaxAgeMs(RaidEveryMs)) _resumedAt = 0;
 		if (!asleep) return;
 		_resumedAt = now;
+		_upsRetryAt = _raidRetryAt = 0;
 		_catchUp = true;
 		foreach (var slot in _order) slot.SeenAtMs += gap;
 	}
@@ -1442,11 +1479,11 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 	/// woke up — and so is neither alive nor dead yet. Bounded by the reader's own freshness limit,
 	/// so a reader that hangs after the sleep still greys its icons out as it would have otherwise.
 	/// </summary>
-	private bool AwaitingReader(IconSlot slot) => AwaitingReader(slot.Id);
+	private bool AwaitingReader(IconSlot slot) => !slot.Dead && AwaitingReader(slot.Id);
 
 	private bool AwaitingReader(string id) =>
 		_resumedAt != 0 && Snapshot(id, out var at, out var period) &&
-		at < _resumedAt && NowMs - _resumedAt <= MaxAgeMs(period);
+		at != 0 && at < _resumedAt && NowMs - _resumedAt <= MaxAgeMs(period);
 
 	private bool ShouldReadTopIo() => AnyVolumeShown() && _r.Volumes.Sum(v => (v.ReadMb ?? 0) + (v.WriteMb ?? 0)) > 0.5;
 
@@ -1505,7 +1542,8 @@ internal sealed partial class TrayApp : ApplicationContext, IGuidStore
 			var old = pool.Id == "fan" ? !key.Contains('/') : card && key.Length != 8 && key.All(char.IsDigit);
 			if (key.Length == 0 || old) return false;
 			// A required source can retain its history even without a tray position.
-			Pooled(id, metric, pool, key, pool.Id == "free" ? $"Свободно {key}" : card ? metric.Label : key);
+			Pooled(id, metric, pool, key, pool.Id == "free" ? $"Свободно {key}" : card ? metric.Label : key,
+				placeholder: true);
 			return true;
 		}
 		return false;
@@ -1562,7 +1600,8 @@ private int _reloadAttempts;
 	private void ShowCore()
 	{
 		var ci = CultureInfo.InvariantCulture;
-		var slowFresh = Fresh(_r.SlowAt, SlowEveryMs);
+		var slowStamp = Volatile.Read(ref _r.SlowAt);
+		var slowFresh = Fresh(slowStamp, SlowEveryMs);
 
 		var cpu = Slot("cpu", CpuMetric, CpuGuid);
 		Record(cpu, _r.CpuLoad, unit: "%");
@@ -1595,7 +1634,7 @@ private int _reloadAttempts;
 		}
 		var slow = _r.Slow;
 		var cpuTemp = Slot("cpu.temp", CpuTempMetric, CpuTempGuid);
-		if (slowFresh) Record(cpuTemp, slow.CpuTemp, unit: "°C", stamp: _r.SlowAt);
+		if (slowFresh) Record(cpuTemp, slow.CpuTemp, unit: "°C", stamp: slowStamp);
 		Show(cpuTemp, Whole(slow.CpuTemp), slow.CpuTemp, $"пакет {Deg(slow.CpuTemp)}" + (slow.CpuPackage is null ? "" : $" · CPU №{slow.CpuPackage}"));
 	}
 
@@ -1624,7 +1663,7 @@ private int _reloadAttempts;
 			{
 				slot.Dead = true;
 				slot.NeverAnswered = slot.MeasuredAt == default;
-				slot.PercentLevel = Alarm.Normal;
+				slot.PercentLevel = slot.GbLevel = Alarm.Normal;
 				// What it last said, and when. "— the adapter is gone from the system" answers
 				// half the question; the other half is what it was showing before it went.
 				if (slot.LastText is not null) { slot.FarewellText = slot.LastText; slot.FarewellAt = slot.MeasuredAt; }
@@ -1638,6 +1677,9 @@ private int _reloadAttempts;
 				slot.DetailTail = "";
 			}
 
+			if (slot.NeverAnswered && slot.Guid == Guid.Empty && slot.Pool is not null &&
+				NowMs - slot.SeenAtMs <= ForgetAfterMs && Snapshot(slot, out var first, out _) && first != 0)
+				slot.Guid = slot.Pool.For(slot.PoolKey, allowDisplace: false) ?? Guid.Empty;
 			slot.LastDetail = Reason(slot) + Farewell(slot);
 			NoteLevelChange(slot, Alarm.Dead);
 
@@ -1763,13 +1805,13 @@ private int _reloadAttempts;
 
 	private bool Snapshot(string id, out long at, out int period)
 	{
-		if (id.StartsWith("disk.raid.", StringComparison.Ordinal)) { at = _r.RaidAt; period = RaidEveryMs; }
-		else if (id.StartsWith("disk.", StringComparison.Ordinal)) { at = _r.DisksAt; period = DiskEveryMs; }
-		else if (id.StartsWith("free.", StringComparison.Ordinal)) { at = _r.SpaceAt; period = SpaceEveryMs; }
-		else if (id == "ups") { at = _r.UpsAt; period = UpsEveryMs; }
+		if (id.StartsWith("disk.raid.", StringComparison.Ordinal)) { at = Volatile.Read(ref _r.RaidAt); period = RaidEveryMs; }
+		else if (id.StartsWith("disk.", StringComparison.Ordinal)) { at = Volatile.Read(ref _r.DisksAt); period = DiskEveryMs; }
+		else if (id.StartsWith("free.", StringComparison.Ordinal)) { at = Volatile.Read(ref _r.SpaceAt); period = SpaceEveryMs; }
+		else if (id == "ups") { at = Volatile.Read(ref _r.UpsAt); period = UpsEveryMs; }
 		else if (id == "cpu.temp" ||
 				 (id.StartsWith("fan.", StringComparison.Ordinal) &&
-				  !id.StartsWith("fan.gpu", StringComparison.Ordinal))) { at = _r.SlowAt; period = SlowEveryMs; }
+				  !id.StartsWith("fan.gpu", StringComparison.Ordinal))) { at = Volatile.Read(ref _r.SlowAt); period = SlowEveryMs; }
 		else { at = 0; period = 0; return false; }
 		return true;
 	}
@@ -1799,7 +1841,8 @@ private int _reloadAttempts;
 			_gpuPool.Remember(key);
 			_vramPool.Remember(key);
 			_gpuTempPool.Remember(key);
-			_gpuFanPool.Remember(key);
+			if (gpu.FanRpm.HasValue || gpu.FanDuty.HasValue || _slots.ContainsKey("fan.gpu." + key))
+				_gpuFanPool.Remember(key);
 		}
 		var ci = CultureInfo.InvariantCulture;
 		foreach (var g in _r.Gpus)
@@ -1849,6 +1892,7 @@ private int _reloadAttempts;
 					(g.FanDuty.HasValue ? $" (задание {Pct(g.FanDuty)})" : "");
 				continue;
 			}
+			if (byDuty && !g.FanDuty.HasValue) continue;
 			if (!byDuty) fan.HasTachometer = true;
 			fan.DisplayUnit = byDuty ? "%" : null;
 			var speed = g.FanRpm ?? g.FanDuty;
@@ -1918,10 +1962,10 @@ private int _reloadAttempts;
 		// version makes its timestamp visible. Moving the timestamp after it would break that.
 		var version = Volatile.Read(ref _disksVersion);
 		_diskPool.BeginSample();
-		var disks = _r.Disks;   // one read of the field: it is replaced whole from a pool thread
 		var changed = version != _shownDisks;
-		// A snapshot nobody has refreshed for three periods is a memory, not a reading.
-		if (!Fresh(_r.DisksAt, DiskEveryMs)) return;
+		var disksStamp = Volatile.Read(ref _r.DisksAt);
+		if (!Fresh(disksStamp, DiskEveryMs)) return;
+		var disks = _r.Disks;
 		// Keys computed once per published list, not once per tick: the list is replaced whole
 		// every 62 seconds and the keys cannot change without it.
 		if (!ReferenceEquals(disks, _diskListSeen))
@@ -1951,7 +1995,7 @@ private int _reloadAttempts;
 
 			// A disk that is wearing out matters more than a disk that is warm — the same
 			// argument that already puts a failing RAID disk straight into the red.
-			Record(slot, d.Temp, d.Temp, unit: "°C", stamp: _r.DisksAt);
+			Record(slot, d.Temp, d.Temp, unit: "°C", stamp: disksStamp);
 			var identified = !key.Contains("@unknown#", StringComparison.Ordinal);
 			if (d.WearPercent.HasValue || !identified)
 				slot.WearAlarmAt = d.WearPercent >= 95 ? slot.MeasuredAt : null;
@@ -2008,10 +2052,11 @@ private int _reloadAttempts;
 	private void ShowRaidDisks()
 	{
 		var version = Volatile.Read(ref _raidVersion);   // version before data — see ShowDisks
-		var disks = _r.RaidDisks;
 		_raidPool.BeginSample();
 		var changed = version != _shownRaid;
-		if (!Fresh(_r.RaidAt, RaidEveryMs)) return;
+		var raidStamp = Volatile.Read(ref _r.RaidAt);
+		if (!Fresh(raidStamp, RaidEveryMs)) return;
+		var disks = _r.RaidDisks;
 		foreach (var disk in disks) _raidPool.Remember(disk.SourceKey);
 		for (var i = 0; i < disks.Count; i++)
 		{
@@ -2029,7 +2074,7 @@ private int _reloadAttempts;
 			// A healthy answer proves the disk is alive even without a temperature gauge.
 			// Sleeping disks likewise keep their last known health without a current number.
 			var severity = failing ? NeverAlerts : d.Asleep ? 0 : d.Temp ?? 0;
-			Record(slot, d.Temp, severity, unit: "°C", stamp: _r.RaidAt);
+			Record(slot, d.Temp, severity, unit: "°C", stamp: raidStamp);
 			if (!changed && slot.LastText is not null) continue;
 			var health = string.IsNullOrEmpty(d.Health) ? "" : failing ? $"   ЗДОРОВЬЕ: {d.Health}" : "   здоровье в норме";
 			if (d.PreviousHealth && d.HealthAt is { } at) health += $" (данные {at:dd.MM.yyyy HH:mm})";
@@ -2047,17 +2092,23 @@ private int _reloadAttempts;
 	/// </summary>
 	private void ShowFans()
 	{
+		_fanPool.BeginSample();
+		var slowStamp = Volatile.Read(ref _r.SlowAt);
+		if (!Fresh(slowStamp, SlowEveryMs)) return;
 		var slow = _r.Slow;
 		var fans = slow.Fans;
-		_fanPool.BeginSample();
-		if (!Fresh(_r.SlowAt, SlowEveryMs)) return;
 		if (!ReferenceEquals(fans, _fanListSeen))
 		{
 			_fanListSeen = fans;
 			_fanKeysOfList = FanKeys(fans);
 		}
 
-		foreach (var key in _fanKeysOfList) _fanPool.Remember(key);
+		for (var i = 0; i < fans.Count && i < _fanKeysOfList.Length; i++)
+		{
+			var key = _fanKeysOfList[i];
+			if (fans[i].Rpm > 0) _fanSeen.Add(key);
+			if (_fanSeen.Contains(key) || _config.Get($"fan.{key}").Required == true) _fanPool.Remember(key);
+		}
 		for (var i = 0; i < fans.Count && i < _fanKeysOfList.Length; i++)
 		{
 			var fan = fans[i];
@@ -2068,7 +2119,6 @@ private int _reloadAttempts;
 			// does a case fan in its zero-rpm mode at the moment of the first poll, and latching
 			// the list there meant it never got one until the program was restarted. A header the
 			// user has marked as expected gets one straight away, stopped or not.
-			if (fan.Rpm > 0) _fanSeen.Add(key);
 			var id = $"fan.{key}";
 			if (_config.Icons.ContainsKey($"fan.{fan.Name}") && fans.Count(f => f.Name == fan.Name) == 1)
 				Migrate($"fan.{fan.Name}", id);
@@ -2079,7 +2129,7 @@ private int _reloadAttempts;
 			var slot = Pooled(id, FanMetric, _fanPool, key, label);
 			if (slot is null) continue;
 			var severity = StallSeverity(slot, fan.Rpm, fan.Duty);
-			Record(slot, fan.Rpm, severity, unit: "об/мин", stamp: _r.SlowAt);
+			Record(slot, fan.Rpm, severity, unit: "об/мин", stamp: slowStamp);
 			var duty = fan.Duty.HasValue ? $"   задание {Pct(fan.Duty)}" : "";
 			var policy = slot.Settings.Stall switch
 			{
@@ -2193,7 +2243,7 @@ private int _reloadAttempts;
 			if (!built)
 			{
 				built = true;
-				var top = Fresh(_r.TopIoAt, TopIoEveryMs) ? _r.TopIo : null;
+				var top = Fresh(Volatile.Read(ref _r.TopIoAt), TopIoEveryMs) ? _r.TopIo : null;
 				_topIoLine = top is { Count: > 0 }
 					? "\n" + string.Join(" · ", top.Select(t => $"{t.Name} {Mb2(t.Mb)}"))
 					: "";
@@ -2220,7 +2270,8 @@ private int _reloadAttempts;
 	private void ShowFreeSpace()
 	{
 		_freePool.BeginSample();
-		if (!Fresh(_r.SpaceAt, SpaceEveryMs)) return;
+		var spaceStamp = Volatile.Read(ref _r.SpaceAt);
+		if (!Fresh(spaceStamp, SpaceEveryMs)) return;
 		var volumes = _r.Space;
 		foreach (var volume in volumes) _freePool.Remember(volume.Name);
 		if (volumes.Count > _freePool.Size - _freePool.Used)
@@ -2238,7 +2289,7 @@ private int _reloadAttempts;
 			// says which of the two fired.
 			var byGb = GigabyteSeverity(slot, s.FreeGb);
 			var severity = Math.Max(usedPercent, byGb);
-			Record(slot, s.FreeGb, severity, unit: "ГБ", stamp: _r.SpaceAt);
+			Record(slot, s.FreeGb, severity, unit: "ГБ", stamp: spaceStamp);
 
 			// Terabytes past a thousand gigabytes. A RAID volume on a server has five digits of
 			// free space, the drawing code knows steps only up to four characters, and the fifth
@@ -2282,14 +2333,15 @@ private int _reloadAttempts;
 		if (!_ups.Present) return;
 
 		var version = Volatile.Read(ref _upsVersion);   // version before data — see ShowDisks
-		var ups = _r.Ups;   // one read: charge and the battery flag must come from one answer
 		var slot = Slot("ups", UpsMetric, UpsGuid);
-		if (!Fresh(_r.UpsAt, UpsEveryMs)) return;
+		var upsStamp = Volatile.Read(ref _r.UpsAt);
+		if (!Fresh(upsStamp, UpsEveryMs)) return;
+		var ups = _r.Ups;
 		var severity = UpsSeverity(slot, ups);
 		// The severity is passed even when there is no charge gauge: an agent that answers
 		// "on battery" without a capacity OID is in the state the icon exists for, and the slot
 		// used to go grey and drop out of the summary because Record had no number to draw.
-		Record(slot, ups.Charge, severity, unit: "%", stamp: _r.UpsAt);
+		Record(slot, ups.Charge, severity, unit: "%", stamp: upsStamp);
 
 		// Going onto battery is the event a UPS is bought for. Through the same notification
 		// policy as everything else: this branch used to call Balloon and the event log directly,
@@ -2319,7 +2371,7 @@ private int _reloadAttempts;
 				else if (ups.Bypass == false && _lastBypass == true)
 					worse = "ИБП вышел из байпаса.";
 				_lastBypass = ups.Bypass;
-				_lastBypassAt = _r.UpsAt;
+				_lastBypassAt = upsStamp;
 			}
 			if (ups.NeedsNewBattery == true && _lastReplace != true)
 				worse = (worse is null ? "" : worse + " ") + "ИБП просит заменить батарею.";
@@ -2328,7 +2380,7 @@ private int _reloadAttempts;
 			if (ups.NeedsNewBattery.HasValue)
 			{
 				_lastReplace = ups.NeedsNewBattery;
-				_lastReplaceAt = _r.UpsAt;
+				_lastReplaceAt = upsStamp;
 			}
 		}
 		slot.UpsEvent = string.IsNullOrEmpty(power) ? worse : string.IsNullOrEmpty(worse) ? power : power + " " + worse;
@@ -2577,7 +2629,7 @@ private int _reloadAttempts;
 	}
 
 	/// <summary>The same, for a family that draws its tray identity from a pool.</summary>
-	private IconSlot Pooled(string id, Metric metric, GuidPool pool, string key, string label)
+	private IconSlot Pooled(string id, Metric metric, GuidPool pool, string key, string label, bool placeholder = false)
 	{
 		if (_slots.TryGetValue(id, out var known))
 		{
@@ -2590,7 +2642,8 @@ private int _reloadAttempts;
 			return known;
 		}
 
-		var guid = pool.For(key);
+		var pending = placeholder && Snapshot(id, out var at, out _) && at == 0;
+		var guid = pending ? null : pool.For(key, allowDisplace: !placeholder);
 		if (guid is null && _config.Get(id).Required != true) return null;
 
 		var slot = new IconSlot
@@ -2822,7 +2875,8 @@ private string Tooltip(IconSlot slot)
 		if (level == slot.Level) return;
 		var was = slot.BeforeGap ?? slot.Level;
 		slot.Level = level;
-		if (level == Alarm.Unknown) { slot.BeforeGap = was; return; }
+		// Unknown bandwidth preserves threshold history, but an answer still ends an outage.
+		if (level == Alarm.Unknown && was != Alarm.Dead) { slot.BeforeGap = was; return; }
 		if (slot.BeforeGap == Alarm.Critical && level == Alarm.Critical) slot.ResumedCriticalTick = _tick;
 		slot.BeforeGap = null;
 		if (was == level) return;
@@ -2831,7 +2885,8 @@ private string Tooltip(IconSlot slot)
 			slot.NeverAnswered = false;
 			was = Alarm.Unknown;
 		}
-		if (was == Alarm.Unknown && level <= Alarm.Normal) return;   // nothing happened yet
+		if (was == Alarm.Unknown && level <= Alarm.Normal &&
+			(level != Alarm.Dead || slot.NeverAnswered)) return;
 
 		var line = $"{DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}  {LabelOf(slot)}: " +
 				   $"{Alarm.Name(was)} → {Alarm.Name(level)}" +
@@ -2853,13 +2908,13 @@ private string Tooltip(IconSlot slot)
 		// the notification setting is about the red, it is off by default on most metrics, and on
 		// volumes and uptime it is not even in the menu — so a required volume that vanished used
 		// to say nothing at all, against the hint of the very menu item that marks it.
-		if (level == Alarm.Dead && was >= Alarm.Normal && required)
+		if (level == Alarm.Dead && required)
 		{
 			Notify(slot, $"{name}: данные пропали — {slot.LastDetail}", critical: false, asked: true, kind: "source-lost");
 			return;
 		}
 		if (level == Alarm.Dead) return;
-		if (was == Alarm.Dead && level >= Alarm.Normal && required)
+		if (was == Alarm.Dead && required)
 		{
 			Notify(slot, $"{name}: данные снова есть ({Alarm.Name(level)}) — {slot.LastDetail}",
 				critical: level == Alarm.Critical, asked: true, kind: "source-returned");
@@ -2987,8 +3042,7 @@ private string Tooltip(IconSlot slot)
 	/// <summary>The CSV header, and the contract with whoever reads the file back.</summary>
 	private const string LogHeader = "time;id;value;unit;severity;status;measured_at;level";
 
-	private string LogPath => Path.Combine(AppContext.BaseDirectory,
-		string.IsNullOrWhiteSpace(_config.Log.Path) ? "TrayMon.csv" : _config.Log.Path);
+	private string LogPath => Config.ResolvePath(_config.Log.Path, "TrayMon.csv");
 
 	/// <summary>
 	/// Optional CSV trail. Off by default and never faster than every 30 s — at tick rate this
@@ -3267,6 +3321,7 @@ private string Tooltip(IconSlot slot)
 		if (Interlocked.Exchange(ref _topIoRefreshRunning, 1) == 1) return;
 		try
 		{
+			if (_disposed) return;
 			// A gap longer than two periods makes the sample a baseline instead of a reading — two
 			// ticks, when a tick is longer: with TickMs above 24 s every sample used to be a
 			// baseline, and the process line was never shown at all.
@@ -3401,17 +3456,13 @@ private string Tooltip(IconSlot slot)
 	/// the highlight switched off, while the journal and the summary icon agreed it was normal.
 	/// </remarks>
 	private bool AlertsOn(IconSlot slot) =>
-		!slot.SuppressAlarm && (slot.Settings.Alerts ?? true) && WarnOf(slot) < NeverAlerts;
+		!slot.SuppressAlarm && (slot.Settings.Alerts ?? true) && WarnOf(slot) < NeverAlerts &&
+		!(slot.Metric.StallAlarm && slot.Settings.Stall == "off");
 
 	private Color PlateOf(IconSlot slot)
 	{
 		var hex = slot.Settings.Color;
-		if (!string.IsNullOrWhiteSpace(hex))
-		{
-			try { return ColorTranslator.FromHtml(hex); }
-			catch (Exception) { /* hand-edited nonsense in the file — fall back to the default */ }
-		}
-		return slot.Metric.Plate;
+		return Config.ValidColor(hex) ? ColorTranslator.FromHtml(hex) : slot.Metric.Plate;
 	}
 
 	private string LabelOf(IconSlot slot, bool withUnit = true) => _dry ? slot.Metric.Label :
@@ -3774,39 +3825,89 @@ private bool Persist(IconSlot slot, Action<IconSettings> change, Action<Config> 
 		form.CancelButton = close;
 		layout.Controls.Add(hint, 0, 0);
 		layout.Controls.Add(list, 0, 1);
-		layout.Controls.Add(close, 0, 2);
+		var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, AutoSize = true };
+		var settings = new Button { Text = "Настроить выбранный…", AutoSize = true, Margin = new Padding(0, 12, 12, 0), Enabled = false };
+		actions.Controls.Add(close);
+		actions.Controls.Add(settings);
+		layout.Controls.Add(actions, 0, 2);
 		form.Controls.Add(layout);
 
 		IconSlot[] rows = [];
 		string[] captions = [];
 		var filling = false;
+		var checking = false;
 		void RefreshList()
 		{
+			if (checking || filling || form.IsDisposed) return;
 			var next = _order.OrderBy(s => Array.IndexOf(Groups, s.Metric.Group)).ThenBy(s => s.Metric.Order)
 				.ThenBy(s => LabelOf(s), StringComparer.CurrentCultureIgnoreCase).ToArray();
 			var labels = next.Select(s => $"{s.Metric.Group}  ·  {LabelOf(s)}  ·  {Reading(s)}").ToArray();
-			if (rows.SequenceEqual(next) && captions.SequenceEqual(labels) &&
+			var same = rows.SequenceEqual(next);
+			if (same && captions.SequenceEqual(labels) &&
 				rows.Select((s, i) => s.Settings.Enabled == list.GetItemChecked(i)).All(match => match)) return;
 			var selected = list.SelectedIndex >= 0 ? rows[list.SelectedIndex] : null;
 			var top = list.TopIndex;
-			rows = next;
-			captions = labels;
 			filling = true;
 			list.BeginUpdate();
 			try
 			{
-				list.Items.Clear();
-				for (var i = 0; i < rows.Length; i++) list.Items.Add(captions[i], rows[i].Settings.Enabled);
-				list.SelectedIndex = Array.IndexOf(rows, selected);
-				if (rows.Length > 0) list.TopIndex = Math.Min(top, rows.Length - 1);
+				if (same)
+				{
+					for (var i = 0; i < rows.Length; i++)
+					{
+						if (captions[i] != labels[i]) list.Items[i] = labels[i];
+						if (list.GetItemChecked(i) != rows[i].Settings.Enabled) list.SetItemChecked(i, rows[i].Settings.Enabled);
+					}
+				}
+				else
+				{
+					list.Items.Clear();
+					for (var i = 0; i < next.Length; i++) list.Items.Add(labels[i], next[i].Settings.Enabled);
+				}
+				rows = next;
+				captions = labels;
+				var index = Array.IndexOf(rows, selected);
+				if (index != list.SelectedIndex) list.SelectedIndex = index;
+				if (rows.Length > 0 && list.TopIndex != top) list.TopIndex = Math.Min(top, rows.Length - 1);
 			}
 			finally { list.EndUpdate(); filling = false; }
 		}
+		var timer = new System.Windows.Forms.Timer { Interval = 2000 };
 		list.ItemCheck += (_, e) =>
 		{
-			if (!filling && !SetEnabled(rows[e.Index], e.NewValue == CheckState.Checked)) e.NewValue = e.CurrentValue;
+			if (filling) return;
+			if (checking) { e.NewValue = e.CurrentValue; return; }
+			checking = true;
+			timer.Stop();
+			try
+			{
+				if (!SetEnabled(rows[e.Index], e.NewValue == CheckState.Checked)) e.NewValue = e.CurrentValue;
+			}
+			finally { checking = false; if (!form.IsDisposed) timer.Start(); }
 		};
-		var timer = new System.Windows.Forms.Timer { Interval = 2000 };
+		void ConfigureSelected(Point? location = null)
+		{
+			var index = list.SelectedIndex;
+			if (checking || index < 0 || index >= rows.Length) return;
+			var rect = list.GetItemRectangle(index);
+			ShowMetricSettings(rows[index], location ?? list.PointToScreen(new Point(rect.Left + 20, rect.Bottom)));
+		}
+		list.SelectedIndexChanged += (_, _) => settings.Enabled = list.SelectedIndex >= 0;
+		settings.Click += (_, _) => ConfigureSelected();
+		list.MouseUp += (_, e) =>
+		{
+			if (e.Button != MouseButtons.Right) return;
+			var index = list.IndexFromPoint(e.Location);
+			if (index < 0) return;
+			list.SelectedIndex = index;
+			ConfigureSelected(list.PointToScreen(e.Location));
+		};
+		list.KeyDown += (_, e) =>
+		{
+			if (e.KeyData != Keys.Apps && e.KeyData != (Keys.Shift | Keys.F10) && e.KeyData != (Keys.Control | Keys.Enter)) return;
+			e.SuppressKeyPress = true;
+			ConfigureSelected();
+		};
 		timer.Tick += (_, _) => RefreshList();
 		form.FormClosed += (_, _) => { timer.Dispose(); _visibilityPicker = null; };
 		_visibilityPicker = form;
@@ -4049,7 +4150,7 @@ private void EditAppearance(IconSlot slot)
 	/// <returns>False when the change was refused, so the caller can put its tick back.</returns>
 	private bool SetEnabled(IconSlot slot, bool enabled)
 	{
-bool CanHide()
+		bool CanHide()
 		{
 			if (!CarriesMenu(slot) || _order.Count(CarriesMenu) > 1) return true;
 			Info("Последний значок скрыть нельзя — иначе не останется меню.");
@@ -4124,7 +4225,8 @@ bool CanHide()
 			confirmedCommand = command;
 		}
 
-		if (Autostart.Enable(confirmedCommand, _config.Tools?.Smartctl, out var error))
+		var error = SetupActions.Enable(Config.Read(), confirmedCommand);
+		if (error is null)
 		{
 			Info("TrayMonN будет запускаться при входе в Windows.");
 			return Autostart.IsEnabled;
@@ -4303,7 +4405,7 @@ bool CanHide()
 		{
 			var slot = _order[i];
 			if (slot.Pool is null || slot.Guid == Guid.Empty) continue;
-			if (slot.Pool.For(slot.PoolKey) is { } guid) slot.Guid = guid;
+			if (slot.Pool.For(slot.PoolKey, allowDisplace: !slot.Dead) is { } guid) slot.Guid = guid;
 			else if (_config.Get(slot.Id).Required == true) slot.Guid = Guid.Empty;
 			else
 			{
@@ -4411,7 +4513,7 @@ bool CanHide()
 	{
 		if (_summaryOpen) return;
 		_summaryOpen = true;
-		try { TextWindow("TrayMonN · сводка", "", refresh: () => SummaryText(byScore)); }
+		try { TextWindow("TrayMonN · сводка", "", summary: SummaryText, byScore: byScore); }
 		finally { _summaryOpen = false; }
 	}
 
@@ -4480,6 +4582,7 @@ bool CanHide()
 			Alarm.Warning => "предупр",
 			Alarm.Normal => "норма",
 			Alarm.Dead => "нет данных",
+			Alarm.Unknown when slot.Metric == NetMetric && slot.LastValue.HasValue => "нет полосы",
 			_ => "—",
 		};
 		return name.PadRight(10);
@@ -4563,13 +4666,13 @@ bool CanHide()
 		// hour ago, and that is the question a grey-looking tray actually raises.
 		text.AppendLine("фоновые источники (последний ответ, попытка и следующий опрос):");
 		if (_lhm.Disabled) text.AppendLine("  датчики, вентиляторы: выключены настройкой Sensors.UseSensorDriver");
-		else Age(text, "датчики, вентиляторы", _slowSuccess, _r.SlowAt, _slowAt, SlowEveryMs);
-		if (ShouldReadTopIo()) Age(text, "процессы по в/в", _topIoSuccess, _r.TopIoAt, _topIoAt, TopIoEveryMs);
+		else Age(text, "датчики, вентиляторы", _slowSuccess, Volatile.Read(ref _r.SlowAt), _slowAt, SlowEveryMs);
+		if (ShouldReadTopIo()) Age(text, "процессы по в/в", _topIoSuccess, Volatile.Read(ref _r.TopIoAt), _topIoAt, TopIoEveryMs);
 		else text.AppendLine("  процессы по в/в: опрос приостановлен (тома скрыты или нет обмена)");
-		Age(text, "температуры дисков", _disksSuccess, _r.DisksAt, _diskAt, DiskEveryMs);
-		Age(text, "свободное место", _spaceSuccess, _r.SpaceAt, _spaceAt, SpaceEveryMs);
-		Age(text, "диски за RAID", _raidSuccess, _r.RaidAt, Math.Max(_raidAt, _raidRetryAt), RaidEveryMs);
-		Age(text, "ИБП", _upsSuccess, _r.UpsAt, Math.Max(_upsAt, _upsRetryAt), UpsEveryMs);
+		Age(text, "температуры дисков", _disksSuccess, Volatile.Read(ref _r.DisksAt), _diskAt, DiskEveryMs);
+		Age(text, "свободное место", _spaceSuccess, Volatile.Read(ref _r.SpaceAt), _spaceAt, SpaceEveryMs);
+		Age(text, "диски за RAID", _raidSuccess, Volatile.Read(ref _r.RaidAt), Math.Max(_raidAt, _raidRetryAt), RaidEveryMs);
+		Age(text, "ИБП", _upsSuccess, Volatile.Read(ref _r.UpsAt), Math.Max(_upsAt, _upsRetryAt), UpsEveryMs);
 		text.AppendLine();
 		text.AppendLine($"файл настроек:    {Config.Path}");
 		if (_config.LoadError is not null) text.AppendLine($"                  {_config.LoadError}");
@@ -4838,6 +4941,11 @@ bool CanHide()
 	/// </summary>
 	private static void Info(string text, MessageBoxIcon icon = MessageBoxIcon.Information)
 	{
+		if (Form.ActiveForm is { Visible: true } active)
+		{
+			MessageBox.Show(active, text, "TrayMonN", MessageBoxButtons.OK, icon);
+			return;
+		}
 		using var owner = Anchor();
 		MessageBox.Show(owner, text, "TrayMonN", MessageBoxButtons.OK, icon);
 	}
@@ -4859,7 +4967,7 @@ bool CanHide()
 
 	/// <summary>A read-only window for text worth copying — diagnostics, the summary, a report.</summary>
 	private static void TextWindow(string title, string text, Func<string> refresh = null,
-		Func<string> report = null, Func<string> test = null)
+		Func<string> report = null, Func<string> test = null, Func<bool, string> summary = null, bool byScore = false)
 	{
 		// Declared before the form so it outlives every control that points at it, and is
 		// released on the way out whatever happens inside.
@@ -4901,6 +5009,7 @@ bool CanHide()
 		buttons.Controls.Add(close);
 		buttons.Controls.Add(copy);
 		string publicReport = null;
+		if (summary is not null) refresh = () => summary(byScore);
 		if (refresh is not null)
 		{
 			void UpdateSnapshot()
@@ -4921,6 +5030,13 @@ bool CanHide()
 				UpdateSnapshot();
 			};
 			buttons.Controls.Add(update);
+			if (summary is not null)
+			{
+				static string Caption(bool sorted) => sorted ? "По группам" : "По остроте состояния";
+				var sort = new Button { Text = Caption(byScore), AutoSize = true };
+				sort.Click += (_, _) => { byScore = !byScore; sort.Text = Caption(byScore); UpdateSnapshot(); };
+				buttons.Controls.Add(sort);
+			}
 			UpdateSnapshot();
 		}
 		if (test is not null)
@@ -5056,7 +5172,6 @@ bool CanHide()
 			lock (_background) pending = _background.Where(t => !t.IsCompleted).ToArray();
 			try { Task.WaitAll(pending, 3000); }
 			catch (AggregateException) { /* source failures have already been recorded */ }
-			var readersFinished = pending.All(t => t.IsCompleted);
 
 			foreach (var slot in _order) slot.Icon?.Dispose();
 			_menu?.Dispose();
@@ -5068,16 +5183,13 @@ bool CanHide()
 			if (_ownsSensors)
 			{
 				_gpu?.Dispose();
-				if (readersFinished)
-				{
-					_perf?.Dispose();
-					_lhm?.Dispose();
-				}
+				if (Volatile.Read(ref _topIoRefreshRunning) == 0) _perf?.Dispose();
+				_lhm?.Dispose();
 			}
 			_self?.Dispose();
 			if (!_dry && Interlocked.Exchange(ref _stopLogged, 1) == 0)
-				WindowsLog.Note("TrayMonN [stop] остановлен." + (!readersFinished || _lhm?.LeftOpen == true
-					? " Драйвер датчиков не выгружен: запрос к накопителю не завершился, " +
+				WindowsLog.Note("TrayMonN [stop] остановлен." + (_lhm?.LeftOpen == true
+					? " Драйвер датчиков не выгружен: опрос не завершился, " +
 					  "драйвер останется загруженным до перезагрузки."
 					: ""));
 		}

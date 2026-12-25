@@ -23,23 +23,40 @@ internal static class TrayApp
     {
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
         if (args is ["--setup", .. var command]) return SetupActions.Run(command);
-        var config = Config.Read();
+        var startup = new object();
+        var output = new object();
+        var active = new List<Task>();
         LhmSensor sensor = null;
         HddSensor raid = null;
         try
         {
             while (Console.ReadLine() is { } line)
             {
-                try
+                active.RemoveAll(task => task.IsCompleted);
+                var input = line;
+                active.Add(Task.Run(() =>
                 {
-                    using var document = JsonDocument.Parse(line);
-                    var result = Respond(document.RootElement);
-                    Console.WriteLine(JsonSerializer.Serialize(result));
-                }
-                catch (Exception) { Console.WriteLine("null"); }
+                    long id = 0;
+                    object result = null;
+                    try
+                    {
+                        using var document = JsonDocument.Parse(input);
+                        id = document.RootElement.GetProperty("id").GetInt64();
+                        result = Respond(document.RootElement.GetProperty("request"));
+                    }
+                    catch (Exception) { /* Notify only the failed request. */ }
+                    string reply;
+                    try { reply = JsonSerializer.Serialize(new { id, result }); }
+                    catch (Exception) { reply = JsonSerializer.Serialize(new { id, result = (object)null }); }
+                    lock (output) Console.WriteLine(reply);
+                }));
             }
         }
-        finally { sensor?.Dispose(); }
+        finally
+        {
+            Task.WaitAll(active.ToArray(), 3000);
+            sensor?.Dispose();
+        }
         return 0;
 
         object Respond(JsonElement request)
@@ -47,7 +64,8 @@ internal static class TrayApp
             var action = request.GetProperty("action").GetString();
             if (action is "slow" or "wear")
             {
-                sensor ??= new LhmSensor(config.Sensors);
+                // Only construction is shared. The board and storage readers have independent locks.
+                lock (startup) sensor ??= new LhmSensor(request.GetProperty("sensors").Deserialize<SensorSettings>());
                 if (action == "slow")
                 {
                     var r = sensor.ReadSlow();
@@ -55,7 +73,7 @@ internal static class TrayApp
                         sensor.Ring0Note, sensor.LastError };
                 }
                 var known = request.GetProperty("models").Deserialize<string[]>();
-                sensor.RefreshDiskTemps(model => known.Count(s => string.Equals(s, model, StringComparison.OrdinalIgnoreCase)));
+                sensor.RefreshDiskTemps(model => known.Count(s => string.Equals(DiskReading.ModelName(s), DiskReading.ModelName(model), StringComparison.OrdinalIgnoreCase)));
                 return sensor.DiskTemps();
             }
             if (action == "raid")
@@ -63,7 +81,7 @@ internal static class TrayApp
                 if (raid is null)
                 {
                     var tools = request.TryGetProperty("tools", out var supplied) && supplied.ValueKind == JsonValueKind.Object
-                        ? supplied.Deserialize<ToolSettings>() : config.Tools;
+                        ? supplied.Deserialize<ToolSettings>() : new ToolSettings();
                     if (!ToolSettings.ScanAllowed(tools.SmartctlScan)) tools.SmartctlScan = ToolSettings.DefaultScan;
                     raid = new HddSensor(tools);
                 }
@@ -76,9 +94,12 @@ internal static class TrayApp
             if (action == "log")
             {
                 var file = request.GetProperty("path").GetString();
-                var refusal = Autostart.ExternalRefusal(Autostart.CheckFolder(AppContext.BaseDirectory),
-                    Autostart.CheckFile(file));
-                return (object)refusal ?? true;
+                if (!Path.IsPathFullyQualified(file)) return null;
+                var install = Autostart.CheckFolder(AppContext.BaseDirectory);
+                var target = Autostart.CheckFile(file);
+                var refusal = Autostart.ExternalRefusal(install, target);
+                return new { permission = (object)refusal ?? true,
+                    clean = refusal is null && install.Error is null && target.Error is null };
             }
             if (action == "state") return Autostart.IsEnabled;
             if (action is "task" or "inspect")
@@ -86,6 +107,8 @@ internal static class TrayApp
                 var state = Autostart.State(out var command, out var note);
                 var task = new { state = state.ToString(), command, note };
                 if (action == "task") return task;
+                var config = Config.Read();
+                if (config.LoadError is not null) return new { task, error = "Не удалось прочитать TrayMon.json." };
                 var folder = AppContext.BaseDirectory;
                 var tool = HddSensor.PathOf(config.Tools.Smartctl);
                 var smartctl = File.Exists(tool) ? tool : config.Tools.Smartctl;
@@ -104,7 +127,7 @@ internal static class TrayApp
             if (action == "enable")
             {
                 var confirmed = request.TryGetProperty("replace", out var previous) ? previous.GetString() : null;
-                return SetupActions.Enable(config, confirmed) ?? "Автозапуск включён.";
+                return SetupActions.Enable(Config.Read(), confirmed) ?? "Автозапуск включён.";
             }
             return null;
         }

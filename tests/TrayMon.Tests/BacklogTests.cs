@@ -54,6 +54,40 @@ public sealed class BacklogTests
 	}
 
 	[Fact]
+	public void RecoveryStartsASeparateGigabyteAlarm()
+	{
+		Config.For("free.C:").WarnGb = 20;
+		Config.For("free.C:").CritGb = 10;
+		foreach (var row in ParityTests.Cases.GetProperty("free").EnumerateArray())
+		{
+			Free(row[0].ValueKind == System.Text.Json.JsonValueKind.Null ? null : row[0].GetDouble(), 40);
+			Assert.Equal(row[1].GetInt32(), Level("free.C:"));
+		}
+	}
+
+	[Fact]
+	public void RequiredAdapterCanReturnWithUnknownBandwidth()
+	{
+		var example = ParityTests.Cases.GetProperty("outage");
+		Config.For("net.LAN").Required = true;
+		R.Nets = new() { ("LAN", 2, 0, 0) };
+		Tick("ShowNetwork");
+		Assert.Equal(example.GetProperty("levels")[0].GetInt32(), Level("net.LAN"));
+		R.Nets.Clear();
+		R.IoCollectFailed = true;
+		Tick("ShowNetwork");
+		Set(_state.App, "_resume", true);
+		Tick("ShowNetwork", example.GetProperty("gap").GetInt32());
+		Assert.Equal(example.GetProperty("levels")[1].GetInt32(), Level("net.LAN"));
+		Assert.Equal(_state.Now, Get(_state.App, "_resumedAt"));
+		R.IoCollectFailed = false;
+		R.Nets.Add(("LAN", 2, 0, 0));
+		Tick("ShowNetwork");
+		Assert.Equal(example.GetProperty("levels")[2].GetInt32(), Level("net.LAN"));
+		Assert.Equal(example.GetProperty("events").GetInt32(), _state.Events.Count);
+	}
+
+	[Fact]
 	public void SourceDetailsRemainReadableBeyondTheTrayLimit()
 	{
 		Config.For("net.LAN").Label = new string('x', 160);
@@ -161,6 +195,23 @@ public sealed class BacklogTests
 	}
 
 	[Fact]
+	public void DutyOnlyFanFadesWhenTheDriverStopsReportingDuty()
+	{
+		const string key = "12345678";
+		foreach (var prefix in new[] { "gpu.", "gpu.temp.", "vram.", "fan.gpu." })
+			Config.For(prefix + key).Enabled = false;
+		Config.For("fan.gpu." + key).Required = true;
+		var card = new GpuReading(0, "Test", 30, 40, null, 50, 50, 4, 8) { Key = key };
+		R.Gpus = new() { card };
+		Tick("ShowGpus");
+		R.Gpus[0] = card with { FanDuty = null };
+		Tick("ShowGpus");
+		Assert.Equal(Alarm.Dead, Level("fan.gpu." + key));
+		Assert.Null(Get(Slot("fan.gpu." + key), "LastValue"));
+		Assert.Contains("данные пропали", Assert.Single(_state.Events).Text);
+	}
+
+	[Fact]
 	public void LostTachometerIsNotEquivalentToDutyOnlyFromStartup()
 	{
 		foreach (var id in new[] { "gpu.", "gpu.temp.", "vram.", "fan.gpu." })
@@ -208,7 +259,7 @@ public sealed class BacklogTests
 		Config.For("free.C:").Required = true;
 		Set(_state.App, "_freePool", new GuidPool("free", "free", new[] { Guid.NewGuid() }));
 		var definition = typeof(TrayApp).GetField("FreeMetric", BindingFlags.Static | BindingFlags.NonPublic);
-		_state.Call("Pooled", "free.C:", definition.GetValue(null), Get(_state.App, "_freePool"), "C:", "Свободно C:");
+		_state.Call("Pooled", "free.C:", definition.GetValue(null), Get(_state.App, "_freePool"), "C:", "Свободно C:", true);
 		_state.Call("Fade");
 		Assert.Contains("ожид", Detail("free.C:"));
 		Free(45);

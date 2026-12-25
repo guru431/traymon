@@ -4,7 +4,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    net::UdpSocket,
+    net::{ToSocketAddrs, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -60,8 +60,10 @@ impl<'a> Cursor<'a> {
         let tag = self.take(1)?[0];
         let len = match self.take(1)?[0] {
             n @ 0..=127 => n as usize,
-            129 => self.take(1)?[0] as usize,
-            130 => u16::from_be_bytes(self.take(2)?.try_into().ok()?) as usize,
+            n @ 0x81..=0x84 => self
+                .take((n & 0x7f) as usize)?
+                .iter()
+                .fold(0usize, |len, &b| (len << 8) | b as usize),
             _ => return None,
         };
         Some((tag, self.take(len)?))
@@ -88,6 +90,7 @@ fn decode(tag: u8, raw: &[u8]) -> Option<u32> {
 #[derive(Debug, PartialEq)]
 enum Reply {
     Drop(usize),
+    Error(u32),
     Data([Option<u32>; 5]),
 }
 
@@ -109,7 +112,10 @@ fn parse(bytes: &[u8], id: u32, community: &[u8], fields: &[usize]) -> Option<Re
     if error == 2 && (1..=fields.len()).contains(&index) {
         return Some(Reply::Drop(index - 1));
     }
-    if error != 0 || index != 0 {
+    if error != 0 {
+        return Some(Reply::Error(error));
+    }
+    if index != 0 {
         return None;
     }
     let mut values = [None; 5];
@@ -227,8 +233,14 @@ impl UpsReader {
             return None;
         }
         let timeout = Duration::from_millis(integer(&cfg["TimeoutMs"], 200, 30000, 1500));
-        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-        socket.connect((host, port)).ok()?;
+        let address = (host, port).to_socket_addrs().ok()?.next()?;
+        let socket = UdpSocket::bind(if address.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        })
+        .ok()?;
+        socket.connect(address).ok()?;
         socket.set_write_timeout(Some(timeout)).ok()?;
         let mut bytes = [0u8; 8192];
         while !self.fields.is_empty() {
@@ -258,6 +270,10 @@ impl UpsReader {
                     }
                 };
                 match parse(&bytes[..n], self.id, community, &self.fields) {
+                    Some(Reply::Error(code)) => {
+                        self.note = format!("Ошибка SNMP · код {code}");
+                        return None;
+                    }
                     Some(Reply::Data(values)) => {
                         self.note = format!("SNMP-агент отвечает · {host}:{port}");
                         for (i, (field, min, max)) in [
@@ -332,7 +348,17 @@ mod tests {
         assert_eq!(parse(&packet, 128, b"other", &[0]), None);
         assert_eq!(read(&make(&binding.repeat(2), 0, 0)), None);
         assert_eq!(read(&make(&[], 2, 2)), Some(Reply::Drop(1)));
-        assert_eq!(read(&make(&[], 2, 3)), None);
+        assert_eq!(read(&make(&[], 5, 1)), Some(Reply::Error(5)));
+        for len in [3, 4] {
+            let mut long = vec![0x30, 0x80 | len];
+            long.resize(1 + len as usize, 0);
+            long.extend_from_slice(&packet[1..]);
+            assert_eq!(read(&long), read(&packet));
+            long[2] = 255;
+            assert_eq!(read(&long), None);
+        }
+        assert_eq!(read(&make(&[], 2, 0)), Some(Reply::Error(2)));
+        assert_eq!(read(&make(&[], 2, 3)), Some(Reply::Error(2)));
         assert_eq!(read(&make(&[0x30, 0x82, 255, 255], 0, 0)), None);
     }
 }

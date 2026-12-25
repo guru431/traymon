@@ -74,19 +74,26 @@ fn replace(src: &Path, dst: &Path, backup: &Path) -> io::Result<()> {
 }
 pub fn publish(src: &Path, dst: &Path, baseline: Option<&[u8]>, written: &[u8]) -> io::Result<()> {
     let Some(prior) = baseline else {
-        return move_new(src, dst);
+        return move_new(src, dst).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::ErrorKind::WouldBlock.into()
+            } else {
+                e
+            }
+        });
     };
     let conflict = src.with_extension("conflict");
     replace(src, dst, &conflict)?;
     if fs::read(&conflict)? == prior {
-        return fs::remove_file(conflict);
+        let _ = fs::remove_file(conflict);
+        return Ok(());
     }
     // A non-cooperating editor changed the file between the comparison and ReplaceFile.
     if fs::read(dst)? == written {
         let rollback = src.with_extension("rollback");
         replace(&conflict, dst, &rollback)?;
         if fs::read(&rollback)? == written {
-            fs::remove_file(rollback)?;
+            let _ = fs::remove_file(rollback);
             return Err(io::ErrorKind::WouldBlock.into());
         }
     }

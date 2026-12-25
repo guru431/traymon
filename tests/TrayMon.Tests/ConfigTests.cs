@@ -30,10 +30,39 @@ public sealed class ConfigTests : IDisposable
 		if (_savedBad is not null) File.WriteAllText(Config.Path + ".bad", _savedBad);
 	}
 
+	private static IEnumerable<string> TempFiles() =>
+		Directory.GetFiles(Path.GetDirectoryName(Config.Path), "TrayMon.json.*.tmp")
+			.Append(Config.Path + ".tmp").Where(File.Exists);
+
 	private static void Clean()
 	{
-		foreach (var path in new[] { Config.Path, Config.Path + ".bad", Config.Path + ".tmp" })
+		foreach (var path in TempFiles().Append(Config.Path).Append(Config.Path + ".bad"))
 			if (File.Exists(path)) File.Delete(path);
+	}
+
+	[Fact]
+	public void SharedConfigCasesRejectBadTypesButPreserveRecoverableSettings()
+	{
+		var cases = ParityTests.Cases;
+		foreach (var sample in cases.GetProperty("reject").EnumerateArray())
+		{
+			File.WriteAllText(Config.Path, sample.GetRawText());
+			Assert.NotNull(Config.Read().LoadError);
+		}
+		File.WriteAllText(Config.Path, cases.GetProperty("legacy").GetRawText());
+		var legacy = Config.Read();
+		Assert.Equal(4000, legacy.TickMs);
+		Assert.False(legacy.Get("cpu").Alerts);
+		var body = cases.GetProperty("typos").GetRawText();
+		File.WriteAllText(Config.Path, body);
+		var config = Config.Read();
+		Assert.Null(config.LoadError);
+		foreach (var field in new[] { "Theme", "Ink", "Stall", "Color" }) Assert.Contains(field, config.LoadNote);
+		Assert.Null(config.Theme);
+		Assert.Null(config.Get("cpu").Color);
+		Assert.Null(config.Get("cpu").Ink);
+		Assert.Null(config.Get("cpu").Stall);
+		Assert.Equal(body, File.ReadAllText(Config.Path));
 	}
 
 	[Fact]
@@ -317,7 +346,7 @@ public sealed class ConfigTests : IDisposable
 	public void SaveLeavesNoTemporaryFileBehind()
 	{
 		Assert.True(new Config().Save(out _));
-		Assert.False(File.Exists(Config.Path + ".tmp"));
+		Assert.Empty(TempFiles());
 	}
 
 	[Fact]
@@ -333,7 +362,7 @@ public sealed class ConfigTests : IDisposable
 		config.For("cpu").Label = "Новый процессор";
 		Assert.True(config.Save(out error), error);
 		Assert.Equal("Новый процессор", Config.Read().Get("cpu").Label);
-		Assert.False(File.Exists(Config.Path + ".tmp"));
+		Assert.Empty(TempFiles());
 	}
 
 	[Fact]
@@ -349,7 +378,7 @@ public sealed class ConfigTests : IDisposable
 			Assert.NotEmpty(error);
 		}
 		Assert.Equal(before, File.ReadAllBytes(Config.Path));
-		Assert.False(File.Exists(Config.Path + ".tmp"));
+		Assert.Empty(TempFiles());
 	}
 
 	/// <summary>
@@ -723,6 +752,30 @@ public sealed class ConfigTests : IDisposable
 	}
 
 
+	private static void CheckFields(System.Text.Json.JsonElement value, System.Text.Json.JsonElement schema,
+		System.Text.Json.JsonElement root, string path)
+	{
+		if (schema.TryGetProperty("$ref", out var reference))
+			schema = root.GetProperty("$defs").GetProperty(reference.GetString().Split('/').Last());
+		if (value.ValueKind == System.Text.Json.JsonValueKind.Array)
+		{
+			foreach (var item in value.EnumerateArray()) CheckFields(item, schema.GetProperty("items"), root, path);
+		}
+		if (value.ValueKind != System.Text.Json.JsonValueKind.Object) return;
+		foreach (var field in value.EnumerateObject())
+		{
+			var key = path + "." + field.Name;
+			if (schema.TryGetProperty("properties", out var known) && known.TryGetProperty(field.Name, out var rule))
+				CheckFields(field.Value, rule, root, key);
+			else
+			{
+				Assert.True(schema.TryGetProperty("additionalProperties", out var extra) &&
+					extra.ValueKind == System.Text.Json.JsonValueKind.Object, $"Unknown schema field {key}");
+				CheckFields(field.Value, extra, root, key);
+			}
+		}
+	}
+
 	[Theory]
 	[InlineData("guide.md")]
 	[InlineData("guide.ru.md")]
@@ -738,8 +791,7 @@ public sealed class ConfigTests : IDisposable
 		{
 			var json = example.Groups[1].Value;
 			using var document = System.Text.Json.JsonDocument.Parse(json);
-			foreach (var pair in document.RootElement.EnumerateObject())
-				Assert.True(properties.TryGetProperty(pair.Name, out _), $"Unknown schema field {pair.Name}");
+			CheckFields(document.RootElement, schema.RootElement, schema.RootElement, name);
 			File.WriteAllText(Config.Path, json);
 			var config = Config.Read();
 			Assert.Null(config.LoadError);

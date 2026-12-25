@@ -196,6 +196,27 @@ check "pre-push: token in .githooks/<other file> is refused" 1 "$rc"
 git -C "$repo" reset -q --hard HEAD~1
 rm -rf "$repo/.githooks"
 
+# Text converted in place can become binary, or contain bytes outside UTF-8.
+for encoding in utf16 cp1251 plus; do
+  case $encoding in
+    utf16) printf '\377\376' > "$repo/a.txt"
+           printf '%s\n' "$token" | iconv -f UTF-8 -t UTF-16LE >> "$repo/a.txt" ;;
+    cp1251) printf '\301 %s\n' "$token" > "$repo/a.txt" ;;
+    plus) printf '++%s\n' "$token" > "$repo/a.txt" ;;
+  esac
+  git -C "$repo" add a.txt
+  rc=0
+  ( cd "$repo" && sh "$hooks/pre-commit" ) >/dev/null 2>&1 || rc=$?
+  check "pre-commit: modified $encoding file is refused" 1 "$rc"
+  git -C "$repo" commit -qm encoding --no-verify
+  head=$(git -C "$repo" rev-parse HEAD)
+  rc=0
+  printf 'refs/heads/main %s refs/heads/main %s\n' "$head" "$zero" \
+    | ( cd "$repo" && sh "$hooks/pre-push" origin https://example.invalid/x.git ) >/dev/null 2>&1 || rc=$?
+  check "pre-push: $encoding file is refused" 1 "$rc"
+  git -C "$repo" reset -q --hard HEAD~1
+done
+
 # 9) Every LINE of .sanitize-patterns is its own pattern. `grep -Ef` reads the file that way,
 #    and the hook pipes it through `tr` first — one character away from deleting the newlines
 #    instead of the CRs and leaving a single pattern, the concatenation of all of them, that
@@ -310,8 +331,9 @@ done
 # The ignore rules cover ordinary staging and the hook covers forced staging.
 # Include a nested path that Git quotes when reporting names in the index.
 cp "$hooks/../.gitignore" "$repo/.gitignore"
-mkdir -p "$repo/settings" "$repo/журнал"
-set -- TrayMon.json.0123456789abcdef0123456789abcdef.tmp \
+mkdir -p "$repo/settings" "$repo/журнал" "$repo/TrayMonR/target" "$repo/output" "$repo/.tmp" "$repo/tests/TrayMon.Tests/TestResults"
+set -- TrayMonR/target/cache output/build .tmp/sample tests/TrayMon.Tests/TestResults/results \
+  ChooseSensorsOnFirstRun FINDINGS.md IDEAS-archive.pdf TrayMon.json.0123456789abcdef0123456789abcdef.tmp \
   settings/TrayMon.json.123.456.conflict \
   settings/TrayMon.json.123.456.rollback \
   TrayMon.csv.1 'журнал/TrayMon.csv.old' 'журнал/TrayMon.csv.old.2'

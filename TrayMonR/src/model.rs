@@ -365,7 +365,7 @@ impl Alarm {
             Critical => "красный",
         }
     }
-    fn score(v: f64, (warn, crit): Pair) -> f64 {
+    pub(crate) fn score(v: f64, (warn, crit): Pair) -> f64 {
         if v < 0. {
             0.
         } else if v < warn {
@@ -546,6 +546,14 @@ impl Slot {
             self.kind.unit()
         }
     }
+    pub fn status(&self) -> &'static str {
+        if self.unknown_bandwidth {
+            "скорость линка неизвестна"
+        } else {
+            self.level.label()
+        }
+    }
+
     pub fn live(&self) -> bool {
         self.level >= Normal || self.unknown_bandwidth
     }
@@ -792,6 +800,7 @@ impl Slot {
         if self.kind.fan() {
             let stalled = data.value == Some(0.)
                 && !data.duty_only
+                && name(&s["Stall"]) != Some("off")
                 && (name(&s["Stall"]) != Some("zero-ok") || data.stalled_driven);
             sev = data.value.map(|_| if stalled { 100. } else { 0. });
         }
@@ -916,6 +925,8 @@ impl Slot {
     }
     fn fade(&mut self, why: &str) {
         self.level = Dead;
+        self.percent = Dead;
+        self.space = Normal;
         self.unknown_bandwidth = false;
         self.waiting = false;
         self.reason = why.into();
@@ -935,15 +946,14 @@ impl Slot {
         let before = self.previous_alarm;
         let after = self.level;
         let state = std::mem::take(&mut self.state_message);
-        if after == Unknown {
-            return false;
-        }
-        if !self.answered && after == Dead {
+        // A live link with no bandwidth still answers. Keep its threshold
+        // history while the denominator is unknown, but record a real outage.
+        if after == Unknown && (!self.live() || before != Dead) || !self.answered && after == Dead {
             return false;
         }
         self.previous_alarm = after;
         let required = self.required(cfg);
-        if before != after && (before != Unknown || after >= Warning) {
+        if before != after && (before != Unknown || after >= Warning || after == Dead) {
             history.push_front(Transition {
                 when: now,
                 kind: self.kind,
@@ -955,16 +965,16 @@ impl Slot {
                     "{stamp} · {} · {} → {} ({})",
                     self.label(cfg),
                     before.label(),
-                    after.label(),
+                    self.status(),
                     self.text()
                 ),
             });
             history.truncate(50);
         }
         let red = after == Critical && before != Critical;
-        let (tag, message) = if required && before >= Normal && after == Dead {
+        let (tag, message) = if required && before != Dead && after == Dead {
             ("source-lost", format!("данные пропали. {}", self.reason))
-        } else if required && before == Dead && after >= Normal {
+        } else if required && before == Dead && self.live() {
             (
                 "source-returned",
                 format!("данные снова есть. {state} {}", self.data.detail),
@@ -1010,19 +1020,32 @@ pub struct Monitor {
     pub no_link: HashSet<String>,
     pub failures: HashMap<Source, String>,
     pool: GuidPool,
+    sampled: HashSet<Source>,
 }
 
 impl Monitor {
     pub fn slot(&self, id: &str) -> Option<&Slot> {
         self.slots.iter().find(|s| s.id == id)
     }
-    fn ensure(&mut self, cfg: &mut Config, kind: Kind, key: &str, now: u64) -> usize {
+    fn ensure(
+        &mut self,
+        cfg: &mut Config,
+        kind: Kind,
+        key: &str,
+        now: u64,
+        placeholder: bool,
+    ) -> usize {
         let data = Reading::new(kind, key, None);
         let id = data.id();
         if let Some(i) = self.slots.iter().position(|s| s.id == id) {
             return i;
         }
-        let suffix = self.pool.assign(cfg, kind, key);
+        let suffix =
+            if placeholder && kind.pool().len() > 1 && !self.sampled.contains(&kind.source()) {
+                None
+            } else {
+                self.pool.allocate(cfg, kind, key, !placeholder)
+            };
         cfg.init_icon(&id, suffix);
         let number = self.numbers.entry(kind).or_default();
         *number += 1;
@@ -1048,7 +1071,7 @@ impl Monitor {
             if s.kind == Disk && s.answered {
                 cfg.disk_limits(&s.id, s.data.limits);
             }
-            s.suffix = self.pool.assign(cfg, s.kind, &s.data.key);
+            s.suffix = self.pool.allocate(cfg, s.kind, &s.data.key, s.live());
             if s.live() && s.kind != Worst {
                 s.level = s.evaluate(cfg);
             }
@@ -1069,8 +1092,8 @@ impl Monitor {
                 if kind.legacy(key) {
                     continue;
                 }
-                let i = self.ensure(cfg, kind, key, now);
-                if self.slots[i].level == Unknown {
+                let i = self.ensure(cfg, kind, key, now, true);
+                if self.slots[i].level == Unknown && !self.slots[i].live() {
                     self.slots[i].reason = "Ожидание первого ответа".into();
                 }
             }
@@ -1087,28 +1110,28 @@ impl Monitor {
         if source == Source::Space && rows.len() > Free.pool().len() {
             rows.sort_by_key(|r| !flag(&cfg.doc["Icons"][r.id()]["Required"], false));
         }
+        let first = self.sampled.insert(source);
+        rows.retain(|row| {
+            if let Some(old) = &row.old_key {
+                cfg.migrate(&format!("{}.{}", row.kind.id(), old), &row.id());
+            }
+            if row.kind != Fan {
+                return true;
+            }
+            if row.value.is_some_and(|rpm| rpm > 0.) {
+                self.spinning.insert(row.key.clone());
+            }
+            self.spinning.contains(&row.key) || flag(&cfg.doc["Icons"][row.id()]["Required"], false)
+        });
         for row in &rows {
             self.pool.remember(cfg, row.kind, &row.key);
         }
         let mut seen = Vec::new();
         for row in rows {
-            if let Some(old) = &row.old_key {
-                cfg.migrate(&format!("{}.{}", row.kind.id(), old), &row.id());
-            }
-            if row.kind == Fan {
-                if row.value.is_some_and(|rpm| rpm > 0.) {
-                    self.spinning.insert(row.key.clone());
-                }
-                if !self.spinning.contains(&row.key)
-                    && !flag(&cfg.doc["Icons"][row.id()]["Required"], false)
-                {
-                    continue;
-                }
-            }
             if row.kind == Disk {
                 cfg.disk_limits(&row.id(), row.limits);
             }
-            let i = self.ensure(cfg, row.kind, &row.key, now);
+            let i = self.ensure(cfg, row.kind, &row.key, now, false);
             let slot = &mut self.slots[i];
             if slot.suffix.is_none() {
                 slot.suffix = self.pool.assign(cfg, row.kind, &row.key);
@@ -1133,6 +1156,9 @@ impl Monitor {
         }
         for (i, s) in self.slots.iter_mut().enumerate() {
             if s.kind.source() == source && !seen.contains(&i) {
+                if first && s.suffix.is_none() && s.required(cfg) {
+                    s.suffix = self.pool.allocate(cfg, s.kind, &s.data.key, false);
+                }
                 let reason = match s.kind {
                     Net if self.no_link.contains(&s.data.key) => "Нет линка, проверьте подключение",
                     Net => "Адаптер пропал из системы",
@@ -1159,7 +1185,7 @@ impl Monitor {
         self.resumed = now;
         for s in &mut self.slots {
             s.seen += gap;
-            if s.kind.source().period() != 0 {
+            if s.live() && s.kind.source().period() != 0 {
                 s.waiting = true;
             }
         }
@@ -1178,18 +1204,23 @@ impl Monitor {
             }
         }
         let mut remaining = carriers.len();
+        let mut enabled = self.slots.iter().filter(|s| s.enabled(cfg)).count();
         self.slots.retain_mut(|s| {
             if s.level != Dead || s.kind.pool().len() == 1 || now.saturating_sub(s.seen) < 86400000
             {
                 return true;
             }
             if let Some(i) = s.suffix {
+                if s.enabled(cfg) && enabled <= 1 {
+                    return true;
+                }
                 if carriers.contains(&i) {
                     if remaining <= 1 {
                         return true;
                     }
                     remaining -= 1;
                 }
+                enabled -= usize::from(s.enabled(cfg));
                 self.pool.release(s.suffix);
                 cfg.release(s.kind, &s.data.key);
                 s.suffix = None;
@@ -1214,7 +1245,8 @@ impl Monitor {
             let was = s.previous_alarm;
             if self.idle && s.level != was {
                 self.missed += usize::from(s.level == Critical);
-                self.lost += usize::from(s.level == Dead && was >= Normal && s.required(cfg));
+                self.lost +=
+                    usize::from(s.level == Dead && s.answered && was != Dead && s.required(cfg));
             }
             let notified =
                 s.transition(cfg, now, stamp, &mut self.history, &mut self.events, false);
@@ -1277,7 +1309,7 @@ impl Monitor {
         if missing > 0 {
             detail.push_str(&format!("\nНет данных · {missing}"));
         }
-        let i = self.ensure(cfg, Worst, "", now);
+        let i = self.ensure(cfg, Worst, "", now, false);
         let worst = &mut self.slots[i];
         worst.uncertain = uncertain;
         let level = if level >= Normal && !flag(&worst.settings(cfg)["Alerts"], true) {

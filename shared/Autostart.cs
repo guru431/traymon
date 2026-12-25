@@ -42,9 +42,6 @@ internal static class Autostart
 	/// <summary>TASK_TRIGGER_LOGON.</summary>
 	private const int LogonTrigger = 9;
 
-	private static string _exePath;
-	private static bool _exeResolved;
-
 	/// <summary>
 	/// The executable a task or a shortcut should start — null when there is no such thing.
 	///
@@ -56,24 +53,20 @@ internal static class Autostart
 	/// assembly is the real answer; when it is absent the install actions have nothing to point at
 	/// and say so instead of creating something broken.
 	/// </summary>
-	public static string ExePath
+	public static string ExePath { get; } = ResolveExecutable();
+
+	private static string ResolveExecutable()
 	{
-		get
-		{
-			if (_exeResolved) return _exePath;
-			_exeResolved = true;
-			var running = Environment.ProcessPath;
-			var assemblyName = typeof(Autostart).Assembly.GetName().Name;
-			var appName = assemblyName == "TrayMonR.Provider" ? Product.Name : assemblyName;
-			var apphost = Path.Combine(AppContext.BaseDirectory, appName + ".exe");
-			if (string.IsNullOrEmpty(running))
-				return _exePath = File.Exists(apphost) ? apphost : null;
-			var host = Path.GetFileNameWithoutExtension(running);
-			if (!string.Equals(host, "dotnet", StringComparison.OrdinalIgnoreCase) &&
-				!string.Equals(host, "TrayMonR.Provider", StringComparison.OrdinalIgnoreCase))
-				return _exePath = Path.ChangeExtension(running, ".exe");
-			return _exePath = File.Exists(apphost) ? apphost : null;
-		}
+		var running = Environment.ProcessPath;
+		var assemblyName = typeof(Autostart).Assembly.GetName().Name;
+		var appName = assemblyName == "TrayMonR.Provider" ? Product.Name : assemblyName;
+		var apphost = Path.Combine(AppContext.BaseDirectory, appName + ".exe");
+		var host = Path.GetFileNameWithoutExtension(running);
+		if (!string.IsNullOrEmpty(running) &&
+			!string.Equals(host, "dotnet", StringComparison.OrdinalIgnoreCase) &&
+			!string.Equals(host, "TrayMonR.Provider", StringComparison.OrdinalIgnoreCase))
+			return Path.ChangeExtension(running, ".exe");
+		return File.Exists(apphost) ? apphost : null;
 	}
 
 	/// <summary>False when the program was started through the runtime and there is no apphost to
@@ -594,10 +587,14 @@ dynamic actions = definition.Actions;
 		return target.Writable ? "внешний путь может изменить " + target.Who : null;
 	}
 
+	// Inherit-only ACEs may still carry the unmapped Win32 generic bits.
+	private const FileSystemRights GenericAll = (FileSystemRights)0x10000000;
+	private const FileSystemRights GenericWrite = (FileSystemRights)0x40000000;
+
 	/// <summary>Rights on the folder itself that let somebody replace what is in it.</summary>
 	private const FileSystemRights DangerousHere =
-		FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete |
-		FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+		FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+		FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership | GenericAll | GenericWrite;
 
 	/// <summary>
 	/// Rights on a *parent* that let somebody replace the whole folder. Deliberately narrower:
@@ -606,7 +603,7 @@ dynamic actions = definition.Actions;
 	/// </summary>
 	private const FileSystemRights DangerousAbove =
 		FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
-		FileSystemRights.TakeOwnership;
+		FileSystemRights.TakeOwnership | GenericAll;
 
 	/// <summary>
 	/// Whether anyone outside the administrative accounts may write into a folder — or replace
@@ -627,7 +624,11 @@ dynamic actions = definition.Actions;
 	{
 		who = null;
 		LastCheckError = null;
-		if (string.IsNullOrEmpty(folder)) return false;
+		if (string.IsNullOrWhiteSpace(folder))
+		{
+			LastCheckError = "Не указана папка для проверки прав.";
+			return false;
+		}
 		try
 		{
 			if (LooseChain(folder, out who, includeFutureChildren)) return true;
@@ -657,7 +658,7 @@ dynamic actions = definition.Actions;
 		var here = true;
 		for (var dir = new DirectoryInfo(folder); dir is not null; dir = dir.Parent, here = false)
 		{
-			if (!Loose(dir, here ? DangerousHere : DangerousAbove, out var identity, here && includeFutureChildren)) continue;
+			if (!Loose(dir, !here, out var identity, here && includeFutureChildren)) continue;
 			who = here ? identity : $"{identity} — в родительской папке {dir.FullName}";
 			return true;
 		}
@@ -712,8 +713,13 @@ dynamic actions = definition.Actions;
 	public static bool UnsafeToRun(string file, out string who)
 	{
 		who = null;
-		if (string.IsNullOrWhiteSpace(file)) return false;
-		if (WritableByNonAdmins(Path.GetDirectoryName(file), out var folderWho))
+		try
+		{
+			ArgumentException.ThrowIfNullOrWhiteSpace(file);
+			file = Path.GetFullPath(file);
+		}
+		catch (Exception ex) { LastCheckError = ex.Message; return false; }
+		if (WritableByNonAdmins(Path.GetDirectoryName(file), out var folderWho, includeFutureChildren: true))
 		{
 			who = folderWho;
 			return true;
@@ -736,7 +742,7 @@ dynamic actions = definition.Actions;
 					LastCheckError = folderError ?? "не удалось узнать, куда на самом деле ведёт " + file;
 					return false;
 				}
-				if (!Same(real, file) && WritableByNonAdmins(Path.GetDirectoryName(real), out var realWho))
+				if (!Same(real, file) && WritableByNonAdmins(Path.GetDirectoryName(real), out var realWho, includeFutureChildren: true))
 				{
 					who = $"{realWho} — файл ведёт в {real}";
 					return true;
@@ -766,7 +772,7 @@ dynamic actions = definition.Actions;
 		var errors = new List<string>();
 		var folder = ExePath is null ? AppContext.BaseDirectory : Path.GetDirectoryName(ExePath);
 
-		if (WritableByNonAdmins(folder, out var who))
+		if (WritableByNonAdmins(folder, out var who, includeFutureChildren: true))
 		{
 			what = $"Папка {folder} доступна на запись ({who}).";
 			return true;
@@ -796,9 +802,12 @@ dynamic actions = definition.Actions;
 		var files = new List<string>();
 		if (ExePath is not null) files.Add(ExePath);
 		if (File.Exists(Config.Path)) files.Add(Config.Path);
-		if (!string.IsNullOrWhiteSpace(smartctl)) files.Add(HddSensor.PathOf(smartctl));
 		try
 		{
+			var tool = HddSensor.PathOf(smartctl);
+			if (!string.IsNullOrWhiteSpace(smartctl) || File.Exists(tool)) files.Add(tool);
+			var provider = Path.Combine(folder, Product.Name + ".Provider.exe");
+			if (File.Exists(provider)) files.Add(provider);
 			files.AddRange(Directory.EnumerateFiles(folder, "*.dll"));
 			var executableName = Path.GetFileNameWithoutExtension(ExePath) ?? Product.Name;
 			files.AddRange(Directory.EnumerateFiles(folder, executableName + ".*.json"));
@@ -853,7 +862,7 @@ dynamic actions = definition.Actions;
 		return false;
 	}
 
-	private static bool Loose(DirectoryInfo dir, FileSystemRights dangerous, out string who, bool includeFutureChildren)
+	private static bool Loose(DirectoryInfo dir, bool ancestor, out string who, bool includeFutureChildren)
 	{
 		who = null;
 		var rules = dir
@@ -862,14 +871,21 @@ dynamic actions = definition.Actions;
 
 		foreach (FileSystemAccessRule rule in rules)
 		{
-			if (rule.AccessControlType != AccessControlType.Allow) continue;
-			if (!includeFutureChildren && (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
-			if ((rule.FileSystemRights & dangerous) == 0) continue;
-			if (rule.IdentityReference is not SecurityIdentifier sid || Trusted(sid)) continue;
+			if (!DangerousRule(rule, ancestor, includeFutureChildren)) continue;
+			var sid = (SecurityIdentifier)rule.IdentityReference;
 			who = Describe(sid);
 			return true;
 		}
 		return false;
+	}
+
+	internal static bool DangerousRule(FileSystemAccessRule rule, bool ancestor, bool includeFutureChildren)
+	{
+		if (rule.AccessControlType != AccessControlType.Allow) return false;
+		if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 &&
+			(!includeFutureChildren || rule.InheritanceFlags == InheritanceFlags.None)) return false;
+		return (rule.FileSystemRights & (ancestor ? DangerousAbove : DangerousHere)) != 0 &&
+			rule.IdentityReference is SecurityIdentifier sid && !Trusted(sid);
 	}
 
 	/// <summary>

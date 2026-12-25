@@ -3,9 +3,7 @@ use crate::{
     engine::Engine,
     folder,
     model::{Alarm, Event, Kind, Monitor},
-    now,
-    provider::Provider,
-    stamp, wide,
+    now, stamp, wide,
 };
 use serde_json::json;
 use std::{
@@ -369,7 +367,13 @@ impl Logger {
             let (done, wait) = mpsc::channel();
             self.done = Some(wait);
             thread::spawn(move || {
-                let mut provider = Provider::default();
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                };
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                }
+                let mut approved: Option<PathBuf> = None;
                 while let Ok(batch) = rx.recv() {
                     {
                         let mut status = stats.lock().unwrap();
@@ -379,10 +383,19 @@ impl Logger {
                     let local = batch.path.parent() == Some(folder())
                         && batch.path.file_name().is_some_and(|s| s == "TrayMon.csv");
                     let path = batch.path.clone();
-                    let permission = if local && !folder().join("TrayMonR.Provider.dll").is_file() {
+                    let permission = if !path.is_absolute() {
+                        json!("Ожидался полный путь журнала.")
+                    } else if approved.as_ref() == Some(&path)
+                        || local && !folder().join("TrayMonR.Provider.dll").is_file()
+                    {
                         json!(true)
                     } else {
-                        provider.ask(json!({"action":"log","path":path}))
+                        approved = None;
+                        let check = crate::provider::request(json!({"action":"log","path":path}));
+                        if check["clean"] == true {
+                            approved = Some(path.clone());
+                        }
+                        check["permission"].clone()
                     };
                     let result = (permission == true).then(|| append(batch));
                     let mut status = stats.lock().unwrap();

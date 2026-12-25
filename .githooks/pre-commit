@@ -45,7 +45,7 @@ fi
 # binary blobs as "-<TAB>-<TAB><path>"; text files report numeric add/del counts.
 # Note: grep ERE does not portably treat \t as a tab, so use a literal tab.
 tab=$(printf '\t')
-binstat=$(git -c core.quotePath=false diff --cached --no-relative --numstat --diff-filter=A)
+binstat=$(git -c core.quotePath=false diff --cached --no-relative --numstat --no-renames --diff-filter=A)
 if [ -n "$binstat" ]; then
   binfiles=$(printf '%s\n' "$binstat" | grep -E "^-${tab}-${tab}" | cut -f3- || true)
   if [ -n "$binfiles" ]; then
@@ -63,7 +63,7 @@ fi
 if [ -n "$added" ]; then
   arts=$(printf '%s\n' "$added" \
     | grep -iE \
-      -e '(^|/)(bin/|obj/|out/|smartctl\.exe$|drivedb\.h$)' \
+      -e '(^|/)(bin/|obj/|out/|target/|output/|\.tmp/|TestResults/|ChooseSensorsOnFirstRun$|(FINDINGS|IDEAS)[^/]*\.(md|pdf)$|smartctl\.exe$|drivedb\.h$)' \
       -e '(^|/)TrayMon\.json(\.bad|\.[^/]*\.(tmp|conflict|rollback))?"?$' \
       -e '(^|/)TrayMon\.csv(\.bad|\.1|\.old(\.[^/]*)?)?"?$' || true)
   if [ -n "$arts" ]; then
@@ -73,6 +73,24 @@ if [ -n "$added" ]; then
   fi
 fi
 
+# Modified binary blobs have no diff hunks. Read the actual index (including
+# UTF-16 conversions), and keep producer failures separate from decoding.
+modified=$(git -c core.quotePath=false diff --cached --no-relative --no-renames --numstat --diff-filter=M)
+if [ -n "$modified" ]; then
+  while IFS="$tab" read -r insertions deletions path; do
+    [ "$insertions" = '-' ] || continue
+    staged=$(mktemp)
+    trap 'rm -f "$staged"' EXIT
+    git show ":$path" > "$staged"
+    body=$(tr -d '\000' < "$staged")
+    rm -f "$staged"
+    trap - EXIT
+    if ! scan_text "$path" "$body"; then fail=1; fi
+  done <<EOF
+$modified
+EOF
+fi
+
 # Collect staged diff once. Exclude ONLY .githooks/_scan.sh (its regex constants
 # would self-match the token formats it defines) — every other file under
 # .githooks/ IS scanned, so a concrete token pasted into a hook is caught.
@@ -80,8 +98,12 @@ fi
 # REMOVES a leaked value (e.g. untracking bench/results) must not be blocked by
 # the secret it is deleting — only newly INTRODUCED secrets matter.
 # Git runs hooks at the root, but a manual invocation can start in a subdirectory.
-diff_content=$(git diff --cached --no-relative --unified=0 -- ':/' ':(top,exclude).githooks/_scan.sh')
-added_content=$(printf '%s\n' "$diff_content" | grep '^+' | grep -v '^+++' || true)
+diff_content=$(git diff --cached --no-relative --no-textconv --no-ext-diff --unified=0 -- ':/' ':(top,exclude).githooks/_scan.sh')
+added_content=$(printf '%s\n' "$diff_content" | LC_ALL=C awk '
+  /^diff --git / { hunk=0 }
+  /^@@ / { hunk=1 }
+  hunk && /^\+/ { print substr($0, 2) }
+')
 
 # 2+3) Secret formats and the personal denylist. Both live in .githooks/_scan.sh
 # so the commit-msg hook applies EXACTLY the same rules — the message used to be

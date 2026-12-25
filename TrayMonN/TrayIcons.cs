@@ -159,7 +159,11 @@ public sealed class TrayValueIcon : IDisposable
 	[DllImport("shell32.dll")]
 	private static extern int Shell_NotifyIconGetRect(ref IconIdentifier identifier, out NativeRect rect);
 	[DllImport("user32.dll")]
-	private static extern IntPtr WindowFromPoint(Point point);
+	private static extern IntPtr MonitorFromRect(ref NativeRect rect, uint flags);
+	[DllImport("shcore.dll")]
+	private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+	[DllImport("user32.dll")]
+	private static extern uint GetDpiForSystem();
 	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
 	private static extern IntPtr FindWindow(string className, string title);
 	[DllImport("user32.dll")]
@@ -308,6 +312,7 @@ public sealed class TrayValueIcon : IDisposable
 			Alarm.Critical => CritPlate,
 			Alarm.Warning => WarnPlate,
 			Alarm.Normal => _plate,
+			Alarm.Unknown when text != "—" => _plate,
 			_ => DeadPlate,
 		};
 
@@ -484,11 +489,11 @@ public sealed class TrayValueIcon : IDisposable
 	private int TargetSide()
 	{
 		_sizeWasFallback = !TryRect(out var rect);
-		var window = !_sizeWasFallback
-			? WindowFromPoint(new Point((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2))
-			: FindWindow("Shell_TrayWnd", null);
-		var dpi = GetDpiForWindow(window);
-		return Math.Max(16, GetSystemMetricsForDpi(50 /* SM_CYSMICON */, dpi == 0 ? 96u : dpi));
+		uint dpi = 0;
+		if (!_sizeWasFallback && GetDpiForMonitor(MonitorFromRect(ref rect, 2), 0, out dpi, out _) != 0) dpi = 0;
+		if (dpi == 0) dpi = GetDpiForWindow(FindWindow("Shell_TrayWnd", null));
+		if (dpi == 0) dpi = GetDpiForSystem();
+		return Math.Max(16, GetSystemMetricsForDpi(50 /* SM_CYSMICON */, dpi));
 	}
 
 	internal static Point CallbackPoint(IntPtr packed) =>

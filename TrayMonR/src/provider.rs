@@ -5,10 +5,14 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     io::{BufRead, BufReader, Write},
     os::windows::process::CommandExt,
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::{Arc, LazyLock, Mutex, mpsc},
+    thread,
+    time::Duration,
 };
 
 fn provider_command() -> Option<Command> {
@@ -35,6 +39,7 @@ fn provider_command() -> Option<Command> {
         }
     }
     command
+        .env("DOTNET_EnableDiagnostics", "0")
         .env("PATH", crate::system_path("")?)
         .current_dir(folder())
         .creation_flags(0x08000000);
@@ -48,9 +53,13 @@ pub fn setup(args: impl IntoIterator<Item = OsString>) -> i32 {
         .unwrap_or(1)
 }
 
+type Pending = Arc<Mutex<HashMap<u64, (String, mpsc::Sender<Value>)>>>;
+
 struct Channel {
     child: Child,
-    output: BufReader<ChildStdout>,
+    input: mpsc::Sender<Value>,
+    pending: Pending,
+    reader: thread::JoinHandle<()>,
 }
 impl Channel {
     fn open() -> Option<Self> {
@@ -60,46 +69,156 @@ impl Channel {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
+        let mut stdin = child.stdin.take()?;
         let output = BufReader::new(child.stdout.take()?);
-        Some(Self { child, output })
+        let (input, requests) = mpsc::channel();
+        let pending: Pending = Default::default();
+        let replies = pending.clone();
+        // Neither pipe can block the tray thread or hold the process lock.
+        thread::spawn(move || {
+            for request in requests {
+                if writeln!(stdin, "{request}")
+                    .and_then(|_| stdin.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let reader = thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let Ok(mut response) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                let Some(id) = response["id"].as_u64() else {
+                    break;
+                };
+                if let Some((_, tx)) = replies.lock().unwrap().remove(&id) {
+                    let _ = tx.send(response["result"].take());
+                }
+            }
+            replies.lock().unwrap().clear();
+        });
+        Some(Self {
+            child,
+            input,
+            pending,
+            reader,
+        })
     }
-    fn ask(&mut self, request: Value) -> Option<Value> {
-        let stdin = self.child.stdin.as_mut()?;
-        writeln!(stdin, "{request}").ok()?;
-        stdin.flush().ok()?;
-        let mut answer = String::new();
-        self.output.read_line(&mut answer).ok()?;
-        serde_json::from_str(&answer).ok()
-    }
-}
-impl Drop for Channel {
-    fn drop(&mut self) {
-        self.child.stdin.take();
-        // EOF asks the provider to close its driver. Never wait for hardware on the window thread.
+
+    fn send(&self, id: u64, request: Value) -> Option<mpsc::Receiver<Value>> {
+        let (tx, rx) = mpsc::channel();
+        let action = request["action"].as_str()?;
+        let mut pending = self.pending.lock().unwrap();
+        // Keep timed-out hardware requests outstanding until their real reply:
+        // never pile up more work behind a stuck device.
+        // A fresh scheduler check may overlap the menu's background snapshot.
+        let limit = if action == "task" { 2 } else { 1 };
+        if pending.values().filter(|(a, _)| a == action).count() >= limit {
+            return None;
+        }
+        pending.insert(id, (action.into(), tx));
+        if self
+            .input
+            .send(json!({"id":id, "request":request}))
+            .is_err()
+        {
+            pending.remove(&id);
+            return None;
+        }
+        Some(rx)
     }
 }
 
 #[derive(Default)]
-pub struct Provider {
+struct Service {
     channel: Option<Channel>,
+    serial: u64,
+    failures: u8,
+    retry: u64,
+}
+
+impl Service {
+    fn failed(&mut self, now: u64) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= 5 {
+            self.retry = now + 300000;
+        }
+    }
+}
+
+static SERVICE: LazyLock<Mutex<Service>> = LazyLock::new(Default::default);
+
+pub fn refresh() {
+    let mut service = SERVICE.lock().unwrap();
+    service.retry = 0;
+    service.failures = 0;
+}
+
+pub fn request(data: Value) -> Value {
+    let timeout = match data["action"].as_str() {
+        Some("task") => 1000,
+        Some("inspect") => 2500,
+        Some("slow" | "wear" | "raid") => 30000,
+        _ => 10000,
+    };
+    let rx = {
+        let mut service = SERVICE.lock().unwrap();
+        let now = crate::now();
+        if service.retry > now {
+            return Value::Null;
+        }
+        if service
+            .channel
+            .as_mut()
+            .is_some_and(|c| c.reader.is_finished() || !matches!(c.child.try_wait(), Ok(None)))
+        {
+            service.channel = None;
+        }
+        if service.channel.is_none() {
+            service.channel = Channel::open();
+        }
+        service.serial += 1;
+        service
+            .channel
+            .as_ref()
+            .and_then(|c| c.send(service.serial, data))
+    };
+    let value = rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(timeout)).ok())
+        .unwrap_or_default();
+    if value.is_null() {
+        SERVICE.lock().unwrap().failed(crate::now());
+    } else {
+        refresh();
+    }
+    value
+}
+
+// Menu display can use a snapshot. Mutating actions always query the scheduler again.
+pub fn task_snapshot() -> Value {
+    static SNAPSHOT: Mutex<(Value, bool)> = Mutex::new((Value::Null, false));
+    let mut slot = SNAPSHOT.lock().unwrap();
+    if !slot.1 {
+        slot.1 = true;
+        thread::spawn(|| {
+            let value = action("task");
+            *SNAPSHOT.lock().unwrap() = (value, false);
+        });
+    }
+    slot.0.clone()
+}
+
+#[derive(Default)]
+pub struct Provider {
     pub note: String,
     pub driver_blocked: bool,
     pub asleep: usize,
 }
 impl Provider {
-    pub fn ask(&mut self, request: Value) -> Value {
-        if self.channel.is_none() {
-            self.channel = Channel::open();
-        }
-        let reply = self.channel.as_mut().and_then(|c| c.ask(request));
-        if reply.is_none() {
-            self.channel = None;
-        }
-        reply.unwrap_or_default()
-    }
-
-    pub fn slow(&mut self) -> Vec<Reading> {
-        let response = self.ask(json!({"action":"slow"}));
+    pub fn slow(&mut self, sensors: &Value) -> Vec<Reading> {
+        let response = request(json!({"action":"slow","sensors":sensors}));
         self.board_readings(&response)
     }
     fn board_readings(&mut self, response: &Value) -> Vec<Reading> {
@@ -164,7 +283,7 @@ impl Provider {
     }
 
     pub fn raid(&mut self, refresh: bool, tools: &Value) -> Vec<Reading> {
-        let response = self.ask(json!({"action":"raid","refresh":refresh,"tools":tools}));
+        let response = request(json!({"action":"raid","refresh":refresh,"tools":tools}));
         self.raid_readings(&response)
     }
     fn raid_readings(&mut self, response: &Value) -> Vec<Reading> {
@@ -220,8 +339,19 @@ impl Provider {
     }
 }
 pub fn action(what: &str) -> Value {
-    Provider::default().ask(json!({"action":what}))
+    request(json!({"action":what}))
 }
+#[test]
+fn failed_launches_pause_the_provider() {
+    let mut service = Service::default();
+    for at in 1..5 {
+        service.failed(at);
+        assert_eq!(service.retry, 0);
+    }
+    service.failed(5);
+    assert_eq!(service.retry, 300005);
+}
+
 #[test]
 fn provider_preserves_package_fan_identity_sleep_and_prior_health() {
     let mut provider = Provider::default();

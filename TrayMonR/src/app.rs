@@ -20,7 +20,16 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::*},
+    Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    },
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Power::{RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification},
+        RemoteDesktop::*,
+        Threading::*,
+    },
     UI::{
         HiDpi::*,
         Shell::{NIN_POPUPOPEN, NIN_SELECT},
@@ -35,9 +44,46 @@ pub const COMMAND: u32 = WM_APP + 24;
 const END: u32 = WM_APP + 25;
 const LAYOUT: u32 = WM_APP + 26;
 static TASKBAR: AtomicU32 = AtomicU32::new(u32::MAX);
-// GetMessage can receive synchronous session shutdown messages before it returns.
-// Park ownership only while waiting, so callbacks never alias an active &mut App.
-thread_local! {static WAITING:std::cell::Cell<Option<Box<App>>>=const{std::cell::Cell::new(None)};}
+// Transfer ownership before entering a native message loop. While Windows
+// runs a menu/dialog, only its timer and session handlers may borrow the app.
+type Resume = Box<dyn FnOnce(&mut App)>;
+type Modal = Box<dyn FnOnce() -> Resume>;
+thread_local! {
+    static WAITING: std::cell::Cell<Option<Box<App>>> = const { std::cell::Cell::new(None) };
+    static MODAL: std::cell::Cell<Option<Modal>> = const { std::cell::Cell::new(None) };
+    static EVENTS: std::cell::RefCell<VecDeque<MSG>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+pub(crate) fn modal<T: 'static>(
+    show: impl FnOnce() -> T + 'static,
+    resume: impl FnOnce(&mut App, T) + 'static,
+) {
+    MODAL.with(|slot| {
+        slot.set(Some(Box::new(move || {
+            let result = show();
+            Box::new(move |app| resume(app, result))
+        })))
+    });
+}
+
+fn enqueue(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) {
+    EVENTS.with_borrow_mut(|q| {
+        if q.is_empty() {
+            unsafe {
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+        }
+        q.push_back(MSG {
+            hwnd,
+            message,
+            wParam: w,
+            lParam: l,
+            ..Default::default()
+        });
+    });
+}
+
+const RESUME: u32 = WM_APP + 27;
 
 // Windows may call this procedure synchronously during a shell or menu call.
 // Queue application actions so no callback can re-enter a mutable App.
@@ -75,59 +121,111 @@ pub(crate) unsafe extern "system" fn window_proc(
                     r.bottom - r.top,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
-                PostMessageW(hwnd, LAYOUT, 0, 0);
-                PostMessageW(hwnd, DISPLAY, 0, 0);
+                enqueue(hwnd, LAYOUT, 0, 0);
+                enqueue(hwnd, DISPLAY, 0, 0);
             }
             return 0;
         }
         tray::CALLBACK => QUEUE,
+        WM_POWERBROADCAST if w == PBT_APMRESUMEAUTOMATIC as usize => RESUME,
+        WM_TIMER if w == 1 => WM_TIMER,
+        COMMAND | LAYOUT | DISPLAY | SESSION | SHELL | END | QUEUE => msg,
         WM_WTSSESSION_CHANGE => SESSION,
         WM_DPICHANGED | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => DISPLAY,
         WM_COMMAND => COMMAND,
         WM_CLOSE => END,
-        WM_QUERYENDSESSION | WM_ENDSESSION => {
-            if let Some(mut app) = WAITING.with(|slot| slot.take()) {
-                if app.hwnd == hwnd && !app.uninstalling {
-                    if msg == WM_QUERYENDSESSION {
-                        app.e.flush();
-                        app.tray.clear();
-                    } else if w != 0 {
-                        app.stop();
-                    } else {
-                        unsafe {
-                            PostMessageW(hwnd, DISPLAY, 0, 0);
-                        }
-                    }
-                }
-                WAITING.with(|slot| slot.set(Some(app)));
-            }
-            if msg == WM_QUERYENDSESSION {
-                return 1;
-            }
-            if w != 0 {
-                unsafe {
-                    PostQuitMessage(0);
-                }
-            }
-            return 0;
-        }
-        n if n == TASKBAR.load(Ordering::Relaxed) => SHELL,
+        WM_QUERYENDSESSION | WM_ENDSESSION => msg,
+        n if n != 0 && n == TASKBAR.load(Ordering::Relaxed) => SHELL,
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
     };
-    unsafe {
-        PostMessageW(hwnd, route, w, l);
+    // A native dialog dispatches these messages itself. During an active
+    // app call, retain them in our queue until that borrow has ended.
+    let mut handled = false;
+    if let Some(mut app) = WAITING.with(|slot| slot.take()) {
+        handled = app.hwnd == hwnd && app.system_event(route, w);
+        WAITING.with(|slot| slot.set(Some(app)));
     }
-    0
+    if !handled {
+        enqueue(hwnd, route, w, l);
+    }
+    isize::from(msg == WM_QUERYENDSESSION || msg == WM_POWERBROADCAST)
 }
 
-struct App {
+struct ConfigWatch {
+    handle: HANDLE,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    due: Option<u64>,
+}
+
+impl ConfigWatch {
+    fn stamp() -> Option<(std::time::SystemTime, u64)> {
+        let info = std::fs::metadata(folder().join("TrayMon.json")).ok()?;
+        Some((info.modified().ok()?, info.len()))
+    }
+
+    fn new(measure: bool) -> Self {
+        let handle = if measure {
+            INVALID_HANDLE_VALUE
+        } else {
+            unsafe {
+                FindFirstChangeNotificationW(
+                    wide(&folder().to_string_lossy()).as_ptr(),
+                    0,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE,
+                )
+            }
+        };
+        Self {
+            handle,
+            stamp: Self::stamp(),
+            due: None,
+        }
+    }
+
+    fn signal(&mut self) {
+        self.due = Some(now() + 1000);
+        if unsafe { FindNextChangeNotification(self.handle) } == 0 {
+            self.close();
+        }
+    }
+
+    fn fallback(&mut self) {
+        if self.handle == INVALID_HANDLE_VALUE {
+            let stamp = Self::stamp();
+            if self.stamp != stamp {
+                self.stamp = stamp;
+                self.due = Some(now() + 1000);
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        if self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                FindCloseChangeNotification(self.handle);
+            }
+            self.handle = INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
+impl Drop for ConfigWatch {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub(crate) struct App {
     hwnd: HWND,
     e: Engine,
     tray: Tray,
-    panel: Option<Panel>,
+    pub(crate) panel: Option<Panel>,
     visibility: Option<Panel>,
     uninstalling: bool,
     stopped: bool,
+    ending: bool,
     pending: VecDeque<Event>,
     log: Logger,
     measure: bool,
@@ -144,11 +242,44 @@ impl App {
         self.locked || self.disconnected
     }
     fn timer(&mut self) {
-        self.period = if self.idle() { 30000 } else { self.e.tick };
+        self.period = if self.idle() {
+            self.e.tick.max(30000)
+        } else {
+            self.e.tick
+        };
         unsafe {
             SetTimer(self.hwnd, 1, self.period as u32, None);
         }
     }
+    fn system_event(&mut self, message: u32, w: WPARAM) -> bool {
+        match message {
+            WM_TIMER if w == 1 => self.tick(false),
+            SESSION => self.session(w as u32),
+            RESUME => self.e.resume = true,
+            SHELL | DISPLAY => {
+                self.tray.invalidate(message == SHELL);
+                self.redraw();
+            }
+            WM_QUERYENDSESSION | WM_ENDSESSION if !self.uninstalling => {
+                self.ending = message == WM_QUERYENDSESSION || w != 0;
+                if self.ending {
+                    let _ = self.e.flush();
+                    self.tray.clear();
+                    if message == WM_ENDSESSION {
+                        self.stop();
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
+                    }
+                } else {
+                    self.redraw();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn show(&mut self, view: View) {
         if matches!(view, View::Visibility) {
             self.visibility = Panel::open(view, &self.e, &self.tray);
@@ -178,6 +309,9 @@ impl App {
         }
     }
     fn redraw(&mut self) {
+        if self.uninstalling || self.stopped || self.ending {
+            return;
+        }
         self.e.monitor.finish(
             now(),
             self.period,
@@ -209,6 +343,9 @@ impl App {
         }
     }
     fn tick(&mut self, force: bool) {
+        if self.uninstalling || self.stopped || self.ending {
+            return;
+        }
         self.e.run_tick(self.period, force, &self.tray.carriers());
         self.update();
         if !self.measure {
@@ -284,6 +421,9 @@ impl App {
     }
 
     fn session(&mut self, code: u32) {
+        if self.uninstalling || self.stopped || self.ending {
+            return;
+        }
         let before = self.idle();
         match code {
             WTS_SESSION_LOCK => self.locked = true,
@@ -313,7 +453,8 @@ impl App {
         self.redraw();
     }
     fn install(&mut self, request: Value) {
-        let answer = provider::Provider::default().ask(request);
+        let answer = provider::request(request);
+        provider::task_snapshot();
         menu::info(
             self.hwnd,
             answer.as_str().unwrap_or(
@@ -330,15 +471,20 @@ impl App {
                     menu::info(self.hwnd, "Не удалось проверить действие чужой задачи.");
                     return;
                 };
-                if !menu::confirm(
-                    self.hwnd,
-                    &format!(
-                        "Задача автозапуска принадлежит другой установке или учётной записи.\n{command}\n\nПерезаписать её?"
-                    ),
-                ) {
-                    return;
-                }
-                json!({"action":"enable","replace":command})
+                let hwnd = self.hwnd;
+                let command = command.to_owned();
+                let question = format!(
+                    "Задача автозапуска принадлежит другой установке или учётной записи.\n{command}\n\nПерезаписать её?"
+                );
+                modal(
+                    move || menu::confirm(hwnd, &question),
+                    move |app, yes| {
+                        if yes {
+                            app.install(json!({"action":"enable","replace":command}));
+                        }
+                    },
+                );
+                return;
             }
             Some("Disabled" | "None" | "Broken") => json!({"action":"enable"}),
             _ => {
@@ -359,12 +505,11 @@ impl App {
         self.panel = None;
         self.visibility = None;
         self.tray = Tray::new(self.hwnd, false);
-        let response =
-            provider::Provider::default().ask(json!({"action":"uninstall","settings":settings}));
+        let response = provider::request(json!({"action":"uninstall","settings":settings}));
         let message = response
             .as_str()
             .unwrap_or("Не удалось подтвердить удаление. Проверьте модуль TrayMonR.Provider.");
-        menu::info(
+        menu::notice(
             self.hwnd,
             &format!(
                 "{message}\n\nНастройки · {}\nЖурналы сохранены · {}\nСкопируйте нужные данные перед удалением папки программы.",
@@ -372,10 +517,50 @@ impl App {
                 log::log_path(&self.e).display()
             ),
         );
-        unsafe {
-            PostQuitMessage(0);
+    }
+    pub(crate) fn selected(&mut self, id: Option<u8>, action: Option<Action>) {
+        if let Some(id) = id {
+            self.tray.focus(id);
+        }
+        if let Some(action) = action {
+            self.act(action);
         }
     }
+
+    fn quit(&mut self) {
+        if self.e.flush().is_ok() {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return;
+        }
+        let hwnd = self.hwnd;
+        let message = wide(&format!(
+            "{}\n\nДа — повторить сохранение. Нет — выйти без сохранения. Отмена — продолжить работу.",
+            self.e.note
+        ));
+        modal(
+            move || unsafe {
+                MessageBoxW(
+                    hwnd,
+                    message.as_ptr(),
+                    wide("TrayMonR").as_ptr(),
+                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3,
+                )
+            },
+            |app, answer| match answer {
+                IDYES => app.quit(),
+                IDNO => {
+                    app.e.cfg.dirty = false;
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+                _ => {}
+            },
+        );
+    }
+
     fn act(&mut self, action: Action) {
         use Action::*;
         if self.measure
@@ -404,9 +589,7 @@ impl App {
             ),
             Diagnostics => self.show(View::Diagnostics),
             About => menu::about(&self.e),
-            Exit => unsafe {
-                PostQuitMessage(0);
-            },
+            Exit => self.quit(),
             Refresh => {
                 self.e.refresh();
                 menu::info(
@@ -434,13 +617,21 @@ impl App {
                 }
             }
             Set(id, field, value) => {
-                if field == "Alerts"
-                    && value == false
-                    && !menu::confirm(
-                        self.hwnd,
-                        "Отключить цвет и уведомления по порогам? Оповещения об обязательных данных и смене состояния ИБП сохранятся.",
-                    )
-                {
+                if field == "Alerts" && value == false {
+                    let hwnd = self.hwnd;
+                    modal(
+                        move || {
+                            menu::confirm(
+                                hwnd,
+                                "Отключить цвет и уведомления по порогам? Оповещения об обязательных данных и смене состояния ИБП сохранятся.",
+                            )
+                        },
+                        move |app, yes| {
+                            if yes {
+                                app.change(&id, &[(field, value)]);
+                            }
+                        },
+                    );
                     return;
                 }
                 if field == "Stall" {
@@ -469,10 +660,17 @@ impl App {
                 self.change(&id, &[(a, Value::Null), (b, Value::Null)]);
             }
             Color(id) => {
-                if let Some(s) = self.e.monitor.slot(&id)
-                    && let Some(c) = menu::choose(self.hwnd, tray::color(s, &self.e.cfg))
-                {
-                    self.change(&id, &[("Color", json!(format!("#{c:06X}")))]);
+                if let Some(s) = self.e.monitor.slot(&id) {
+                    let hwnd = self.hwnd;
+                    let current = tray::color(s, &self.e.cfg);
+                    modal(
+                        move || menu::choose(hwnd, current),
+                        move |app, result| {
+                            if let Some(c) = result {
+                                app.change(&id, &[("Color", json!(format!("#{c:06X}")))]);
+                            }
+                        },
+                    );
                 }
             }
             Edit(id, mode) => self.show(View::Change(id, mode)),
@@ -492,6 +690,7 @@ impl App {
                 }
             }
             Open => {
+                self.e.reload(false);
                 let path = folder().join("TrayMon.json");
                 if !path.exists() && self.e.cfg.save(true).is_err() {
                     menu::info(self.hwnd, "Не удалось создать TrayMon.json.");
@@ -524,15 +723,11 @@ impl App {
         } else if msg == WM_CONTEXTMENU || (!v4 && msg == WM_RBUTTONUP) {
             let at = self.tray.anchor(id);
             let task = if self.provider {
-                provider::action("task")
+                provider::task_snapshot()
             } else {
                 Value::Null
             };
-            let action = menu::popup(self.hwnd, at, id, &self.e, self.provider, &task);
-            self.tray.focus(id);
-            if let Some(action) = action {
-                self.act(action);
-            }
+            menu::popup(self.hwnd, at, id, &self.e, self.provider, &task);
         }
     }
     fn stop(&mut self) {
@@ -546,7 +741,17 @@ impl App {
             level: Alarm::Normal,
         });
     }
-    fn messages(mut self: Box<Self>) -> (Box<Self>, i32) {
+    pub(crate) fn panel_command(&mut self, hwnd: HWND, cmd: usize) {
+        if let Some(panel) = &mut self.panel
+            && panel.window == hwnd
+            && panel.command(cmd, &mut self.e, &self.tray)
+        {
+            self.panel = None;
+            self.redraw();
+        }
+    }
+
+    fn messages(mut self: Box<Self>, mut watch: ConfigWatch) -> (Box<Self>, i32) {
         self.timer();
         self.tick(true);
         if !self.measure {
@@ -558,37 +763,72 @@ impl App {
                 }
             }
         }
-        let mut msg = MSG::default();
         loop {
-            // A second instance can ask for the summary even on a 60-second tick.
-            let summary = self.summary;
-            WAITING.with(|slot| slot.set(Some(self)));
-            let ready = if summary.is_null() {
-                WAIT_OBJECT_0 + 1
+            if self.stopped {
+                return (self, 0);
+            }
+            if let Some(show) = MODAL.with(|slot| slot.take()) {
+                WAITING.with(|slot| slot.set(Some(self)));
+                let resume = show();
+                self = WAITING.with(|slot| slot.take().unwrap());
+                if !self.stopped {
+                    resume(&mut self);
+                }
+                continue;
+            }
+            if watch.due.is_some_and(|due| now() >= due) {
+                watch.due = None;
+                if self.e.reload(false) {
+                    self.redraw();
+                }
+            }
+            let msg = if let Some(event) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
+                event
             } else {
-                unsafe {
+                let handles = [self.summary, watch.handle];
+                let count = if self.summary.is_null() {
+                    0
+                } else if watch.handle == INVALID_HANDLE_VALUE {
+                    1
+                } else {
+                    2
+                };
+                let timeout = watch
+                    .due
+                    .map_or(INFINITE, |due| due.saturating_sub(now()) as u32);
+                let mut msg = MSG::default();
+                WAITING.with(|slot| slot.set(Some(self)));
+                let ready = unsafe {
                     MsgWaitForMultipleObjectsEx(
-                        1,
-                        &summary,
-                        INFINITE,
+                        count,
+                        handles.as_ptr(),
+                        timeout,
                         QS_ALLINPUT,
                         MWMO_INPUTAVAILABLE,
                     )
+                };
+                let received = ready == WAIT_OBJECT_0 + count
+                    && unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0;
+                self = WAITING.with(|slot| slot.take().unwrap());
+                if ready == WAIT_FAILED {
+                    return (self, 1);
                 }
+                if ready == WAIT_OBJECT_0 && count > 0 {
+                    self.show(View::Summary);
+                    continue;
+                }
+                if ready == WAIT_OBJECT_0 + 1 && count == 2 {
+                    watch.signal();
+                    continue;
+                }
+                if !received {
+                    continue;
+                }
+                if msg.message == WM_QUIT {
+                    return (self, msg.wParam as i32);
+                }
+                msg
             };
-            let r = if ready == WAIT_OBJECT_0 + 1 {
-                unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) }
-            } else {
-                -1
-            };
-            self = WAITING.with(|slot| slot.take().unwrap());
-            if ready == WAIT_OBJECT_0 {
-                self.show(View::Summary);
-                continue;
-            }
-            if r <= 0 {
-                return (self, if r == 0 { msg.wParam as i32 } else { 1 });
-            }
             let w = msg.wParam;
             let l = msg.lParam;
             let m = msg.message;
@@ -604,29 +844,32 @@ impl App {
                 continue;
             }
             if msg.hwnd == self.hwnd {
+                if m == WM_TIMER && !self.measure {
+                    watch.fallback();
+                }
+                if self.system_event(m, w) {
+                    continue;
+                }
                 match m {
-                    WM_TIMER => {
-                        self.tick(false);
-                        continue;
-                    }
                     QUEUE => {
                         self.callback(w, l);
                         continue;
                     }
-                    SESSION => {
-                        self.session(w as u32);
+                    END => {
+                        self.quit();
                         continue;
                     }
-                    SHELL | DISPLAY => {
-                        self.tray.invalidate(m == SHELL);
-                        self.redraw();
-                        continue;
-                    }
-                    END => return (self, 0),
                     _ => {}
                 }
             }
             if let Some(p) = &mut self.visibility {
+                if m == WM_KEYDOWN && w == 13 && unsafe { IsChild(p.window, msg.hwnd) } != 0 {
+                    let control = unsafe { GetDlgCtrlID(msg.hwnd) };
+                    if control == IDCANCEL || control == crate::panel::OPTIONS as i32 {
+                        enqueue(p.window, COMMAND, control as usize, 0);
+                        continue;
+                    }
+                }
                 if msg.hwnd == p.window
                     && (m == END || m == COMMAND && w & 0xffff == IDCANCEL as usize)
                 {
@@ -677,15 +920,12 @@ impl App {
                     if w == crate::panel::REMOVE && matches!(panel.view, View::Uninstall) {
                         let settings = panel.send(crate::panel::SETTINGS, BM_GETCHECK, 0, 0) == 1;
                         self.uninstall(settings);
-                        continue;
+                        return (self, 0);
                     }
                     if matches!(w & 0xffff, 20 | 21) && w >> 16 != CBN_SELCHANGE as usize {
                         continue;
                     }
-                    if panel.command(w & 0xffff, &mut self.e, &self.tray) {
-                        self.panel = None;
-                        self.redraw();
-                    }
+                    self.panel_command(msg.hwnd, w & 0xffff);
                     continue;
                 }
                 if key && w == 0x74 {
@@ -693,10 +933,22 @@ impl App {
                     continue;
                 }
                 if key && (w == 13 || w == 27) {
+                    let control = unsafe { GetDlgCtrlID(msg.hwnd) };
+                    if matches!(control, 20 | 21)
+                        && unsafe { SendMessageW(msg.hwnd, CB_GETDROPPEDSTATE, 0, 0) } != 0
+                    {
+                        unsafe {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        continue;
+                    }
                     let code = if w == 27 {
                         IDCANCEL
+                    } else if matches!(control, 20 | 21) {
+                        IDOK
                     } else {
-                        unsafe { GetDlgCtrlID(msg.hwnd) }
+                        control
                     };
                     let code = if code == crate::panel::TEXT || code == 101 {
                         if matches!(panel.view, View::Change(..)) {
@@ -707,9 +959,7 @@ impl App {
                     } else {
                         code
                     };
-                    unsafe {
-                        PostMessageW(panel.window, COMMAND, code as usize, 0);
-                    }
+                    enqueue(panel.window, COMMAND, code as usize, 0);
                     continue;
                 }
                 if unsafe { IsDialogMessageW(panel.window, &msg) } != 0 {
@@ -734,7 +984,7 @@ pub fn run(measure: bool, limit: Option<u64>) -> i32 {
             lock = CreateMutexW(null(), 1, wide(r"Local\TrayMon.SingleInstance").as_ptr());
             let second = GetLastError() == ERROR_ALREADY_EXISTS;
             if lock.is_null() {
-                menu::info(
+                menu::notice(
                     null_mut(),
                     "Не удалось проверить, запущена ли другая копия монитора.",
                 );
@@ -791,9 +1041,18 @@ pub fn run(measure: bool, limit: Option<u64>) -> i32 {
         if hwnd.is_null() {
             return 1;
         }
+        let taskbar = TASKBAR.load(Ordering::Relaxed);
+        if taskbar != 0 {
+            ChangeWindowMessageFilterEx(hwnd, taskbar, MSGFLT_ALLOW, null_mut());
+        }
+        let power = RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
         WTSRegisterSessionNotification(hwnd, 0);
         let provider = folder().join("TrayMonR.Provider.dll").is_file() && !measure;
+        let watch = ConfigWatch::new(measure);
         let e = Engine::new(false, measure);
+        if provider {
+            provider::task_snapshot();
+        }
         let app = App {
             hwnd,
             e,
@@ -802,6 +1061,7 @@ pub fn run(measure: bool, limit: Option<u64>) -> i32 {
             visibility: None,
             uninstalling: false,
             stopped: false,
+            ending: false,
             pending: VecDeque::new(),
             log: Logger::new(),
             measure,
@@ -813,10 +1073,13 @@ pub fn run(measure: bool, limit: Option<u64>) -> i32 {
             provider,
             start,
         };
-        let (mut app, code) = Box::new(app).messages();
+        let (mut app, code) = Box::new(app).messages(watch);
         KillTimer(hwnd, 1);
         if !app.uninstalling {
-            app.e.flush();
+            let _ = app.e.flush();
+        }
+        if power != 0 {
+            UnregisterSuspendResumeNotification(power);
         }
         WTSUnRegisterSessionNotification(hwnd);
         app.stop();

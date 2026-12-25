@@ -115,7 +115,9 @@ public sealed unsafe class PdhQuery : IDisposable
 				}
 				return;
 			}
-			if (rc != PDH_MORE_DATA || size == 0) return;
+			const uint limit = 16 * 1024 * 1024;
+			if (rc != PDH_MORE_DATA || size == 0 || size > limit) return;
+			size = Math.Min(limit, size + 512);
 
 			// The new block first, then the old one freed: an AllocHGlobal that throws after the
 			// free left _buffer pointing at released memory, which the next read handed to PDH and
@@ -365,25 +367,20 @@ var cpu = _query.Collect() ? _query.Read(_cpu) : null;
 		// The set of adapter descriptions on a machine is small and stable, but PDH invents
 		// "_2", "_3" suffixes for duplicates and a process running for months should not be
 		// able to grow this without bound.
-		if (_physical.Count > 256) _physical.Clear();
-		var decision = true;
+		if (_physical.Count >= 256) _physical.Clear();
+		return _physical[instance] = MatchesAdapter(instance, _include, _notPhysical);
+	}
+
+	internal static bool MatchesAdapter(string instance, string[] include, string[] exclude)
+	{
 		// An explicit include wins over the denylist. Switching the VPN or the virtual adapter you
 		// actually watch back on used to mean copying the whole built-in denylist out of the README
 		// and editing it — and every substring forgotten on the way brought back a Bluetooth icon.
-		foreach (var wanted in _include)
-			if (instance.Contains(wanted, StringComparison.OrdinalIgnoreCase))
-			{
-				_physical[instance] = true;
-				return true;
-			}
-		foreach (var bad in _notPhysical)
-		{
-			if (!instance.Contains(bad, StringComparison.OrdinalIgnoreCase)) continue;
-			decision = false;
-			break;
-		}
-		_physical[instance] = decision;
-		return decision;
+		foreach (var wanted in include)
+			if (instance.Contains(wanted, StringComparison.OrdinalIgnoreCase)) return true;
+		foreach (var bad in exclude)
+			if (instance.Contains(bad, StringComparison.OrdinalIgnoreCase)) return false;
+		return true;
 	}
 
 	/// <summary>Keeps lettered volumes: "_Total" and "HarddiskVolume5" are not interesting here.</summary>

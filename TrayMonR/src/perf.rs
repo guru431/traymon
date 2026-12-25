@@ -56,7 +56,7 @@ impl Query {
         }
         self.counters.push(counter);
     }
-    fn collect(&mut self) -> bool {
+    pub fn collect(&mut self) -> bool {
         !self.handle.is_null() && unsafe { PdhCollectQueryData(self.handle) } == 0
     }
     pub fn cpu() -> (Self, &'static str) {
@@ -144,7 +144,7 @@ impl Query {
         }
         out
     }
-    pub fn traffic(&mut self, net: &Value) -> Vec<Reading> {
+    pub fn traffic(&mut self, net: &mut Network) -> Vec<Reading> {
         self.no_link.clear();
         if !self.collect() {
             return vec![];
@@ -159,7 +159,7 @@ impl Query {
             .chain(bandwidth.keys())
             .collect();
         for key in names {
-            if !physical(net, key) {
+            if !net.physical(key) {
                 continue;
             }
             let rate = |m: &BTreeMap<String, Option<f64>>| {
@@ -167,7 +167,7 @@ impl Query {
             };
             let link = bandwidth.get(key).copied().flatten().unwrap_or_default() / 1e6;
             if let (Some(rx), Some(tx)) = (rate(&input), rate(&output)) {
-                if let Some(row) = network(net, key, rx, tx, link) {
+                if let Some(row) = network(&net.cfg, key, rx, tx, link) {
                     rows.push(row);
                 } else {
                     self.no_link.insert(key.to_owned());
@@ -185,7 +185,7 @@ impl Query {
         let read = self.array(3);
         let written = self.array(4);
         for key in read.keys().chain(written.keys()).collect::<BTreeSet<_>>() {
-            if key.len() != 2 || !key.ends_with(':') || !key.as_bytes()[0].is_ascii_alphabetic() {
+            if key.as_bytes().get(1) != Some(&b':') || !key.as_bytes()[0].is_ascii_alphabetic() {
                 continue;
             }
             let mut row = Reading::new(Volume, key, None);
@@ -241,46 +241,82 @@ fn value(v: PDH_FMT_COUNTERVALUE) -> Option<f64> {
     (n.is_finite() && n >= 0.).then_some(n)
 }
 
-pub fn physical(cfg: &Value, adapter: &str) -> bool {
-    let adapter = adapter.to_lowercase();
-    let matches = |s: &str| adapter.contains(&s.to_lowercase());
-    let patterns = |key: &str| cfg[key].as_array().into_iter().flatten().filter_map(name);
-    if patterns("Include").any(matches) {
-        return true;
+pub struct Network {
+    cfg: Value,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    cache: std::collections::HashMap<String, bool>,
+}
+impl Network {
+    pub fn new(cfg: &Value) -> Self {
+        let patterns = |key: &str| {
+            cfg[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(name)
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let mut exclude = patterns("NotPhysical");
+        if exclude.is_empty() {
+            exclude = [
+                "Loopback",
+                "isatap",
+                "Teredo",
+                "vEthernet",
+                "Virtual",
+                "Pseudo",
+                "Npcap",
+                "WAN Miniport",
+                "Bluetooth",
+                "QoS",
+                "Filter",
+            ]
+            .into_iter()
+            .map(str::to_lowercase)
+            .collect();
+        }
+        Self {
+            cfg: cfg.clone(),
+            include: patterns("Include"),
+            exclude,
+            cache: Default::default(),
+        }
     }
-    if patterns("NotPhysical").next().is_some() {
-        return !patterns("NotPhysical").any(matches);
+
+    pub fn physical(&mut self, adapter: &str) -> bool {
+        if let Some(result) = self.cache.get(adapter) {
+            return *result;
+        }
+        let lower = adapter.to_lowercase();
+        let matches = |pattern: &String| lower.contains(pattern);
+        let result = self.include.iter().any(matches) || !self.exclude.iter().any(matches);
+        if self.cache.len() >= 256 {
+            self.cache.clear();
+        }
+        self.cache.insert(adapter.into(), result);
+        result
     }
-    ![
-        "Loopback",
-        "isatap",
-        "Teredo",
-        "vEthernet",
-        "Virtual",
-        "Pseudo",
-        "Npcap",
-        "WAN Miniport",
-        "Bluetooth",
-        "QoS",
-        "Filter",
-    ]
-    .into_iter()
-    .any(matches)
 }
 
 pub fn network(cfg: &Value, key: &str, rx: f64, tx: f64, link: f64) -> Option<Reading> {
     if link <= 0. && rx <= 0. && tx <= 0. {
         return None;
     }
-    let adapter = key.to_lowercase();
+    let mut adapter = None;
     let link = cfg["Bandwidth"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, v)| {
             let speed = v.as_f64()?;
-            (!k.trim().is_empty() && speed > 0. && adapter.contains(&k.to_lowercase()))
-                .then_some((k.len(), speed))
+            (!k.trim().is_empty()
+                && speed > 0.
+                && adapter
+                    .get_or_insert_with(|| key.to_lowercase())
+                    .contains(&k.to_lowercase()))
+            .then_some((k.len(), speed))
         })
         .max_by_key(|p| p.0)
         .map(|p| p.1)

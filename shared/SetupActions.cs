@@ -12,8 +12,7 @@ internal static class SetupActions
                 var executable = Path.Combine(folder, Product.Name + ".exe");
                 var legacy = args[0] == "status-legacy" ? Path.Combine(folder, "TrayMon.exe") : null;
                 var state = Autostart.StateFor(executable, legacy, out _, out _);
-                Console.WriteLine(state == Autostart.TaskState.Ours ? "enabled" :
-                    state is Autostart.TaskState.Unreadable or Autostart.TaskState.Broken ? "unknown" : "disabled");
+                Console.WriteLine(Status(state));
                 return 0;
             }
             var error = Execute(args);
@@ -24,14 +23,18 @@ internal static class SetupActions
         return 1;
     }
 
+    internal static string Status(Autostart.TaskState state) => state switch
+    {
+        Autostart.TaskState.Ours => "enabled",
+        Autostart.TaskState.None or Autostart.TaskState.Disabled => "disabled",
+        Autostart.TaskState.Foreign => "foreign",
+        _ => "unknown",
+    };
+
     internal static string Enable(Config config, string confirmedCommand = null, string legacy = null)
     {
         if (config.LoadError is not null) return "Не удалось прочитать TrayMon.json.";
-        var tool = HddSensor.PathOf(config.Tools.Smartctl);
-        foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory, Product.Name + ".Provider.*.json"))
-            if (Autostart.UnsafeToRun(file, out _) || Autostart.LastCheckError is not null)
-                return "Не удалось подтвердить защиту настроек модуля датчиков.";
-        return Autostart.Enable(confirmedCommand, File.Exists(tool) ? tool : config.Tools.Smartctl, out var why, legacy)
+        return Autostart.Enable(confirmedCommand, config.Tools.Smartctl, out var why, legacy)
             ? null : why ?? "Не удалось подтвердить автозапуск.";
     }
 
@@ -51,8 +54,11 @@ internal static class SetupActions
             return state == Autostart.TaskState.Ours && SamePath(command, executable)
                 ? null : Enable(Config.Read(), legacy: legacy);
 
-        if (state == Autostart.TaskState.Foreign && !SamePath(command, executable) && !SamePath(command, legacy))
+        if (state is Autostart.TaskState.Foreign or Autostart.TaskState.Broken)
+        {
+            Console.WriteLine("Задача автозапуска принадлежит другой установке, учётной записи или изменена. Она оставлена без изменений.");
             return null;
+        }
         if (!Autostart.Disable(out var error, legacy)) return error;
         return Autostart.StateFor(executable, legacy, out _, out _) == Autostart.TaskState.None
             ? null : "Не удалось подтвердить удаление задачи автозапуска.";
@@ -88,15 +94,18 @@ internal static class SetupActions
         return target.Exists ? CheckContents(target, update) : null;
     }
 
-    private static string CheckContents(DirectoryInfo directory, bool update)
+    internal static bool Preserved(string name) =>
+        System.Text.RegularExpressions.Regex.IsMatch(name,
+            @"^(?:TrayMon\.json(?:\.bad|\.[^.\\/]+(?:\.[^.\\/]+)*\.(?:conflict|rollback))?|TrayMon\.csv(?:\.1|\.old(?:\.[0-9]+)?)?|smartctl\.exe|drivedb\.h)\z",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal static string CheckContents(DirectoryInfo directory, bool update)
     {
         foreach (var entry in directory.EnumerateFileSystemInfos())
         {
             if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return $"Папка установки содержит ссылку: {entry.Name}";
-            if (!update && (entry is not FileInfo || !new[] { "TrayMon.json", "TrayMon.json.bad",
-                    "TrayMon.json.conflict", "TrayMon.json.rollback", "TrayMon.csv", "smartctl.exe", "drivedb.h" }
-                .Contains(entry.Name, StringComparer.OrdinalIgnoreCase)))
+            if (!update && (entry is not FileInfo || !Preserved(entry.Name)))
                 return "Выберите пустую папку. В указанной папке уже есть другие файлы или другая установка.";
             if (entry is DirectoryInfo child)
             {

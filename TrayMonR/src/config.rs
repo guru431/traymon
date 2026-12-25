@@ -43,7 +43,7 @@ fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
     canonicalize(
         &mut doc,
         &[
-            "TickMs", "Icons", "Slots", "Sensors", "Tools", "Net", "Log", "Ups", "Theme",
+            "TickMs", "Icons", "Slots", "Sensors", "Tools", "Net", "Log", "Ups", "Theme", "$schema",
         ],
     );
     let fields = doc.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
@@ -80,12 +80,24 @@ fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
-    for v in [&doc["Sensors"]["UseSensorDriver"], &doc["Log"]["Enabled"]] {
-        if !v.is_null() && !v.is_boolean() {
+    for pool in doc["Slots"].as_object().unwrap().values() {
+        if pool.as_object().unwrap().values().any(|v| !v.is_string()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
     for v in [
+        doc["Sensors"].get("UseSensorDriver"),
+        doc["Log"].get("Enabled"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !v.is_boolean() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    for v in [
+        &doc["$schema"],
         &doc["Theme"],
         &doc["Log"]["Path"],
         &doc["Tools"]["Smartctl"],
@@ -95,6 +107,20 @@ fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
     ] {
         if !v.is_null() && !v.is_string() {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    for value in [&doc["Log"]["Path"], &doc["Tools"]["Smartctl"]] {
+        if let Some(raw) = value.as_str() {
+            let path = Path::new(raw.trim());
+            if raw.contains('\0')
+                || (!path.is_absolute()
+                    && (path.has_root()
+                        || path
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::Prefix(_)))))
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         }
     }
     for field in ["NotPhysical", "Include"] {
@@ -116,6 +142,10 @@ fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut notes = Vec::new();
+    if !matches!(doc["Theme"].as_str(), None | Some("light" | "dark")) {
+        notes.push("Theme".into());
+        doc["Theme"] = Value::Null;
+    }
     let mut dirty = false;
     for (id, settings) in doc["Icons"].as_object_mut().unwrap() {
         canonicalize(
@@ -144,13 +174,33 @@ fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
             dirty = true;
         }
         for field in ["Enabled", "Alerts", "Required", "NotifyOnCritical"] {
-            if !settings[field].is_null() && !settings[field].is_boolean() {
+            if settings
+                .get(field)
+                .is_some_and(|v| !v.is_boolean() && (field == "Enabled" || !v.is_null()))
+            {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
         for field in ["Label", "Color", "Ink", "Stall"] {
             if !settings[field].is_null() && !settings[field].is_string() {
                 return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        for field in ["Ink", "Stall", "Color"] {
+            if let Some(v) = settings[field].as_str() {
+                let valid = match field {
+                    "Ink" => matches!(v, "light" | "dark"),
+                    "Stall" => matches!(v, "off" | "alarm" | "zero-ok"),
+                    _ => {
+                        v.len() == 7
+                            && v.starts_with('#')
+                            && v.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+                    }
+                };
+                if !valid {
+                    notes.push(format!("{id}.{field}"));
+                    settings[field] = Value::Null;
+                }
             }
         }
         let kind = Kind::split(id).map(|p| p.0);
@@ -207,7 +257,7 @@ fn parse(bytes: &[u8]) -> io::Result<(Value, Vec<String>, bool)> {
             continue;
         };
         if let Some(v) = target.get_mut(key) {
-            if v.as_i64().is_none() {
+            if v.as_i64().and_then(|n| i32::try_from(n).ok()).is_none() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             if !v.as_u64().is_some_and(|v| (min..=max).contains(&v)) {
@@ -310,7 +360,7 @@ pub struct Config {
     path: PathBuf,
     baseline: Option<Vec<u8>>,
     saved_slots: Value,
-    dirty: bool,
+    pub dirty: bool,
 }
 
 fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -422,9 +472,13 @@ impl Config {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let _lock = crate::atomic_file::lock(&self.path)?;
-        let tmp =
-            self.path
-                .with_extension(format!("json.{}.{}.tmp", std::process::id(), crate::now()));
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.path.with_extension(format!(
+            "json.{}.{}.{seq}.tmp",
+            std::process::id(),
+            crate::now()
+        ));
         let mut file = fs::File::create_new(&tmp)?;
         let result = (|| {
             let bytes = serde_json::to_vec_pretty(&self.doc)?;
@@ -490,14 +544,18 @@ impl Config {
                     entry[key] = value.clone();
                 }
             }
-            if let Some((w, c)) = default {
-                let entry = &self.doc["Icons"][id];
-                if entry["Warn"].as_f64().unwrap_or(w) >= entry["Crit"].as_f64().unwrap_or(c) {
-                    self.doc = old;
-                    return Err(io::Error::other(
-                        "Пороги в файле изменились. Укажите новую пару порогов.",
-                    ));
-                }
+            let entry = &self.doc["Icons"][id];
+            if default.is_some_and(|(w, c)| {
+                entry["Warn"].as_f64().unwrap_or(w) >= entry["Crit"].as_f64().unwrap_or(c)
+            }) || entry["WarnGb"]
+                .as_f64()
+                .zip(entry["CritGb"].as_f64())
+                .is_some_and(|(w, c)| w <= c)
+            {
+                self.doc = old;
+                return Err(io::Error::other(
+                    "Пороги в файле изменились. Укажите новую пару порогов.",
+                ));
             }
             if id != "cpu.temp"
                 && self.doc["Icons"][id].as_object().is_some_and(|s| {
@@ -579,6 +637,16 @@ impl GuidPool {
     }
 
     pub fn assign(&mut self, cfg: &mut Config, kind: Kind, key: &str) -> Option<u8> {
+        self.allocate(cfg, kind, key, true)
+    }
+
+    pub fn allocate(
+        &mut self,
+        cfg: &mut Config,
+        kind: Kind,
+        key: &str,
+        allow_displace: bool,
+    ) -> Option<u8> {
         if let Some(i) = self.remember(cfg, kind, key) {
             return Some(i);
         }
@@ -588,6 +656,9 @@ impl GuidPool {
         }
         let map = map.as_object_mut()?;
         for displace in [false, true] {
+            if displace && !allow_displace {
+                break;
+            }
             for &i in kind.pool() {
                 if self.taken.contains_key(&i) {
                     continue;

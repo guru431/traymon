@@ -119,6 +119,12 @@ fn output(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 fn main() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        std::process::exit(1);
+    }
     let mut raw_args = std::env::args_os().skip(1).peekable();
     if raw_args.next_if_eq("--setup").is_some() {
         std::process::exit(provider::setup(raw_args));

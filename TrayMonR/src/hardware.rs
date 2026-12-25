@@ -98,6 +98,11 @@ pub fn core(query: &mut Query, now: u64) -> Vec<Reading> {
 }
 
 pub fn space() -> Vec<Reading> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+    };
+    let mut previous = 0;
+    let changed = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut previous) } != 0;
     let mask = unsafe { GetLogicalDrives() };
     let mut rows = vec![];
     for i in 0..26 {
@@ -106,11 +111,12 @@ pub fn space() -> Vec<Reading> {
         }
         let key = format!("{}:", char::from(b'A' + i));
         let path = wide(&format!("{key}\\"));
-        if unsafe { GetDriveTypeW(path.as_ptr()) } != 3 {
+        // Removable, fixed and RAM disk. Empty readers must not prompt the user.
+        if !matches!(unsafe { GetDriveTypeW(path.as_ptr()) }, 2 | 3 | 6) {
             continue;
         }
         let (mut free, mut total) = (0, 0);
-        if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), null_mut(), &mut total, &mut free) } == 0
+        if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, null_mut()) } == 0
             || total == 0
         {
             continue;
@@ -129,6 +135,11 @@ pub fn space() -> Vec<Reading> {
         };
         row.detail = format!("{amount} из {total:.1} ГБ · занято {}%", pct.round());
         rows.push(row);
+    }
+    if changed {
+        unsafe {
+            SetThreadErrorMode(previous, null_mut());
+        }
     }
     rows
 }

@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using LibreHardwareMonitor.Hardware;
 
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace TrayMon;
 
 /// <summary>One video card, as NVML reports it.</summary>
@@ -60,6 +62,12 @@ public sealed record RaidDisk(string Name, double? Temp, string Serial, string H
 /// </summary>
 public sealed record DiskReading(string Name, double Temp, double? WearPercent, double? SparePercent)
 {
+	internal static string ModelName(string name)
+	{
+		name = name.Trim();
+		return name.StartsWith("NVMe ", StringComparison.OrdinalIgnoreCase) ? name[5..].Trim() : name;
+	}
+
 	/// <summary>
 	/// Serial number, where the storage driver supplied one. Together with the model it forms
 	/// the icon key; an ordinal alone cannot identify an owner when another disk disappears.
@@ -193,12 +201,12 @@ public sealed class Readings
 	// One entry per physical adapter that is up: throughput in MB/s and its link speed.
 	public List<(string Name, double? InMb, double? OutMb, double LinkMb)> Nets = new();
 	public List<(string Name, double? ReadMb, double? WriteMb)> Volumes = new();
-	public List<(string Name, double Mb)> TopIo = new();
-	public List<(string Name, double FreeGb, double TotalGb)> Space = new();
 
 	// ---- published from background tasks: one reference each, always replaced whole ----
 	// volatile, and every reader takes a local copy before using it: reading the field twice
 	// (once for Count, once for the indexer) is how a shrinking list throws IndexOutOfRange.
+	public volatile List<(string Name, double Mb)> TopIo = new();
+	public volatile List<(string Name, double FreeGb, double TotalGb)> Space = new();
 	public volatile SlowReading Slow = SlowReading.Empty;
 	public volatile List<DiskReading> Disks = new();
 	public volatile List<RaidDisk> RaidDisks = new();
@@ -380,6 +388,8 @@ public sealed class GpuSensor : IDisposable
 	[DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetNumFans")] private static extern int NvmlGetNumFans(IntPtr device, out uint count);
 	[DllImport("nvml.dll", EntryPoint = "nvmlDeviceGetUUID", CharSet = CharSet.Ansi)] private static extern int NvmlGetUuid(IntPtr device, StringBuilder uuid, uint length);
 
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+	private static extern IntPtr LoadLibraryExW(string path, IntPtr file, DllImportSearchPath flags);
 	private const int NvmlNotSupported = 3;
 	private const int NvmlFunctionNotFound = 13;
 	private const int NvmlUninitialized = 1;
@@ -412,6 +422,7 @@ public sealed class GpuSensor : IDisposable
 		public string Name;
 		public string Key;
 		public bool FanRpmSupported = true;
+		public bool FanDutySupported = true;
 		public uint UnsupportedFanRpm;
 		public uint Fans = 1;
 	}
@@ -465,8 +476,12 @@ public sealed class GpuSensor : IDisposable
 								 "NVIDIA Corporation", "NVSMI", "nvml.dll"),
 				};
 				foreach (var candidate in known)
-					if (File.Exists(candidate) && NativeLibrary.TryLoad(candidate, out var handle))
-						return handle;
+				{
+					if (!Path.IsPathFullyQualified(candidate) || !File.Exists(candidate)) continue;
+					var handle = LoadLibraryExW(candidate, IntPtr.Zero,
+						DllImportSearchPath.UseDllDirectoryForDependencies | DllImportSearchPath.System32);
+					if (handle != IntPtr.Zero) return handle;
+				}
 				// Failing, not falling back. Returning IntPtr.Zero hands the name back to the
 				// default probing order, which starts with the folder the executable is in — so on
 				// every machine without an NVIDIA driver, which is the ordinary case, a DLL dropped
@@ -495,15 +510,18 @@ public sealed class GpuSensor : IDisposable
 		// while the program runs used to require restarting the program, because the initial
 		// failure had no path back at all.
 		_retryAt = Environment.TickCount64 + ReinitEveryMs;
+		var initialized = false;
 		try
 		{
 			var rc = NvmlInit();
 			if (rc != 0) { LastError = "nvmlInit вернул код " + rc; Release(); return; }
+			initialized = true;
 			if (!Enumerate()) { LastError = "NVML не отдал ни одной карты"; Release(); return; }
 			_ready = true;
 		}
 		catch (Exception ex)
 		{
+			if (initialized) Release();
 			LastError = ex.GetType().Name + ": " + ex.Message;   // no NVIDIA driver — GPU rows stay empty
 		}
 	}
@@ -535,7 +553,11 @@ public sealed class GpuSensor : IDisposable
 			};
 			// Asked once: a card with three fans reports the stopped one only if all of them are
 			// looked at, and the count does not change while the driver is loaded.
-			if (NvmlGetNumFans(device, out var fans) == 0 && fans is > 0 and <= 8) card.Fans = fans;
+			try
+			{
+				if (NvmlGetNumFans(device, out var fans) == 0 && fans is > 0 and <= 8) card.Fans = fans;
+			}
+			catch (EntryPointNotFoundException) { /* Older drivers expose a single fan. */ }
 			cards.Add(card);
 		}
 		// During a probe keep working handles if some indices still cannot be opened.
@@ -735,7 +757,16 @@ public sealed class GpuSensor : IDisposable
 				}
 				catch (EntryPointNotFoundException) { card.FanRpmSupported = false; }
 			}
-			if (NvmlGetFanDuty(card.Handle, fan, out var duty) == 0) requested = duty;
+			if (card.FanDutySupported)
+			{
+				try
+				{
+					var rc = NvmlGetFanDuty(card.Handle, fan, out var duty);
+					if (rc == 0) requested = duty;
+					else if (rc == NvmlFunctionNotFound) card.FanDutySupported = false;
+				}
+				catch (EntryPointNotFoundException) { card.FanDutySupported = false; }
+			}
 			if (rpm.HasValue) fanRpm = fanRpm.HasValue ? Math.Min(fanRpm.Value, rpm.Value) : rpm;
 			if (requested.HasValue) fanDuty = fanDuty.HasValue ? Math.Max(fanDuty.Value, requested.Value) : requested;
 			channels[fan] = (rpm, requested);
@@ -835,23 +866,25 @@ public sealed class LhmSensor : IDisposable
 		{
 			_computer = new Computer
 			{
-				IsCpuEnabled = true,
-				IsStorageEnabled = true,
-				IsMotherboardEnabled = true,
 				// Stays off on purpose and is written out rather than left to the default: one
 				// GPU update here costs ~68 ms against ~4 ms through NVML, so switching this on
 				// would multiply the price of the whole program by seventeen for that source.
 				IsGpuEnabled = false,
 			};
 			_computer.Open();
-			Available = true;
+			// Enumerate slow Super I/O and storage devices only after restricting the driver.
 			RestrictRing0();
+			_computer.IsCpuEnabled = true;
+			_computer.IsMotherboardEnabled = true;
+			_computer.IsStorageEnabled = true;
+			Available = true;
 			Probe();
 		}
 		catch (Exception ex)
 		{
 			// The library itself refused to open. Not "not elevated": without an elevated token it
 			// opens perfectly well and then reads nothing — Probe() and SensorHint() say that one.
+			try { _computer?.Close(); } catch (Exception) { /* Preserve the initialization error. */ }
 			Available = false;
 			LastError = ex.GetType().Name + ": " + ex.Message;
 		}
@@ -1125,7 +1158,7 @@ public sealed class LhmSensor : IDisposable
 		// disk never returns, and waiting for it without a limit left a process with no icons still
 		// holding the single-instance mutex — "TrayMon is already running", with nothing to see.
 		var storage = Monitor.TryEnter(_storageGate, CloseWaitMs);
-		var board = Monitor.TryEnter(_gate, CloseWaitMs);
+		var board = storage && Monitor.TryEnter(_gate, CloseWaitMs);
 		try
 		{
 			_closed = true;

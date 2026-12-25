@@ -31,7 +31,7 @@ const COLOR: i32 = 22;
 const RESET: i32 = 23;
 const CONTRAST: i32 = 24;
 const HINT: i32 = 25;
-const OPTIONS: usize = 26;
+pub const OPTIONS: usize = 26;
 const RANK: usize = 27;
 const SAMPLE: i32 = 200;
 const SIDES: [i32; 3] = [16, 24, 32];
@@ -61,6 +61,7 @@ pub struct Panel {
     scale: i32,
     draft: Draft,
     samples: Vec<HICON>,
+    canvases: [Option<tray::Canvas>; SIDES.len()],
     ids: Vec<String>,
     inputs: [String; 2],
     report: String,
@@ -128,7 +129,7 @@ fn summary(e: &Engine, ranked: bool) -> String {
         text.push_str(&format!(
             "  {} · {} · {}{}\r\n",
             s.label(&e.cfg),
-            s.level.label(),
+            s.status(),
             if overflow {
                 "без значка, все позиции заняты · "
             } else {
@@ -174,7 +175,7 @@ fn summary(e: &Engine, ranked: bool) -> String {
         text.push_str(&format!(
             "  {rank}{} · {} · {value} · {}{}\r\n    {}{}{}\r\n\r\n",
             s.label(&e.cfg),
-            s.level.label(),
+            s.status(),
             s.measured,
             if required {
                 " [обязательный]"
@@ -216,7 +217,7 @@ fn diagnostic(e: &Engine, tray: &Tray) -> String {
         text.push_str(&format!(
             "{} · {} · {} с назад · {}\r\n",
             s.id,
-            s.level.label(),
+            s.status(),
             now().saturating_sub(s.seen) / 1000,
             e.tip(s).replace('\n', " · ")
         ));
@@ -379,9 +380,10 @@ impl Panel {
             let ratio = tray::contrast(tray::plate(state, color), ink);
             low |= ratio < 4.5;
             ratios.push(format!("{ratio:.2}:1"));
-            for side in SIDES {
+            for (index, side) in SIDES.into_iter().enumerate() {
                 for label in LABELS {
                     let icon = tray::sample(
+                        &mut self.canvases[index],
                         if state == Dead { "—" } else { label },
                         state,
                         color,
@@ -454,7 +456,7 @@ impl Panel {
                 &format!(
                     "{} · {}{}\r\n{}",
                     slot.id,
-                    slot.level.label(),
+                    slot.status(),
                     if slot.suffix.is_none() {
                         " · нет свободной позиции"
                     } else {
@@ -538,7 +540,8 @@ impl Panel {
                 ClientToScreen(list, &mut pt);
             }
         }
-        Some(crate::menu::options(self.window, pt, id, e))
+        crate::menu::options(self.window, pt, id, e);
+        Some(None)
     }
     pub fn update_theme(&self, e: &Engine) {
         let theme = if matches!(self.view, View::Appearance(_)) {
@@ -712,6 +715,7 @@ impl Panel {
             scale,
             draft: Default::default(),
             samples: vec![],
+            canvases: Default::default(),
             ids: vec![],
             inputs: Default::default(),
             report: String::new(),
@@ -910,6 +914,7 @@ impl Panel {
         }
     }
     pub fn command(&mut self, cmd: usize, e: &mut Engine, tray: &Tray) -> bool {
+        const SAVE_CONFIRMED: usize = 0x10000;
         match cmd {
             REFRESH => self.refresh(e, tray),
             RANK => {
@@ -930,12 +935,20 @@ impl Panel {
             }
             20..=23 if matches!(self.view, View::Appearance(_)) => {
                 if cmd == COLOR as usize {
-                    if let Some(color) = crate::menu::choose(
-                        self.window,
-                        self.draft.background.unwrap_or(self.draft.normal),
-                    ) {
-                        self.draft.background = Some(color);
-                    }
+                    let hwnd = self.window;
+                    let current = self.draft.background.unwrap_or(self.draft.normal);
+                    crate::app::modal(
+                        move || crate::menu::choose(hwnd, current),
+                        move |app, result| {
+                            if let Some(panel) = app.panel.as_mut().filter(|p| p.window == hwnd)
+                                && let Some(color) = result
+                            {
+                                panel.draft.background = Some(color);
+                                panel.preview();
+                            }
+                        },
+                    );
+                    return false;
                 } else if cmd == RESET as usize {
                     self.draft.background = None;
                     self.send(INK, CB_SETCURSEL, 0, 0);
@@ -959,7 +972,7 @@ impl Panel {
                 }
             }
             2 => return true,
-            1 => {
+            1 | SAVE_CONFIRMED => {
                 if let View::Appearance(id) = &self.view {
                     let values = self.edits();
                     if values.is_empty() {
@@ -999,17 +1012,31 @@ impl Panel {
                             && edits
                                 .iter()
                                 .any(|(_, v)| v.as_f64().is_some_and(|n| n > 100.))
-                            && !crate::menu::confirm(
-                                self.window,
-                                "Порог выше 100 % недостижим. Сохранить его?",
-                            )
+                            && cmd != SAVE_CONFIRMED
                         {
+                            let hwnd = self.window;
+                            crate::app::modal(
+                                move || {
+                                    crate::menu::confirm(
+                                        hwnd,
+                                        "Порог выше 100 % недостижим. Сохранить его?",
+                                    )
+                                },
+                                move |app, yes| {
+                                    if yes {
+                                        app.panel_command(hwnd, SAVE_CONFIRMED);
+                                    }
+                                },
+                            );
                             return false;
                         }
                         let default =
                             limits.then(|| slot.data.limits.unwrap_or(slot.kind.defaults()));
-                        if let Err(err) = e.cfg.commit_checked(id, &edits, !limits, default) {
-                            if limits {
+                        if let Err(err) =
+                            e.cfg
+                                .commit_checked(id, &edits, *mode == Edit::Label, default)
+                        {
+                            if limits || *mode == Edit::Gigabytes {
                                 crate::menu::info(
                                     self.window,
                                     &format!("Пороги не сохранены. {err}"),
