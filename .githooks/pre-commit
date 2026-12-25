@@ -77,7 +77,7 @@ fi
 # UTF-16 conversions), and keep producer failures separate from decoding.
 modified=$(git -c core.quotePath=false diff --cached --no-relative --no-renames --numstat --diff-filter=M)
 if [ -n "$modified" ]; then
-  while IFS="$tab" read -r insertions deletions path; do
+  while IFS="$tab" read -r insertions _ path; do
     [ "$insertions" = '-' ] || continue
     staged=$(mktemp)
     trap 'rm -f "$staged"' EXIT
